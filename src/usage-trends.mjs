@@ -32,6 +32,7 @@ function handleModelDailyTrendClick(event) {
 
 function renderModelDailyTrend(dailySummary, error, { key, title, valueOf, includeTotal = false, hourly = false }) {
   if (state.tokenUsagePeriod === 'today' && !hourly) return '';
+  const loading = hourly ? state.isTokenUsageHourlyLoading : state.isTokenUsageLoading;
   const days = hourly
     ? (dailySummary?.hours || []).map((hour) => ({ ...hour, date: String(hour.start_ms) }))
     : dailySummary?.days || [];
@@ -71,12 +72,12 @@ function renderModelDailyTrend(dailySummary, error, { key, title, valueOf, inclu
 
   let body;
   if (error) body = `<div class="p-4">${renderError(error, hourly ? 'Hourly model trend failed' : 'Daily model trend failed')}</div>`;
-  else if (state.isTokenUsageLoading && !dailySummary) {
+  else if (loading && !dailySummary) {
     body = '<div class="p-4 min-h-[14rem] text-sm animate-pulse" style="color: var(--color-gray);">Loading...</div>';
   } else if (!days.length || (!hourly && !models.length && !series.some(({ values }) => values.some((value) => value !== null)))) {
     body = renderEmptyState(`No ${hourly ? 'hourly' : 'daily'} model data for the selected period.`);
   } else {
-    body = renderModelDailyTrendChart(days, series, visible, selection.day, key, formatBucket);
+    body = renderModelDailyTrendChart(days, series, visible, selection.day, key, formatBucket, loading);
   }
   return `<section data-${key}-panel class="mt-3 grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_304px] gap-3">
     <div class="panel min-w-0">
@@ -95,7 +96,7 @@ function renderModelDailyTrend(dailySummary, error, { key, title, valueOf, inclu
   </section>`;
 }
 
-function renderModelDailyTrendChart(days, series, visible, selectedDay, key, formatBucket) {
+function renderModelDailyTrendChart(days, series, visible, selectedDay, key, formatBucket, loading) {
   const width = 720, height = 220;
   const padding = { bottom: 34, left: 58, right: 16, top: 16 };
   const plotWidth = width - padding.left - padding.right;
@@ -153,7 +154,7 @@ function renderModelDailyTrendChart(days, series, visible, selectedDay, key, for
     <span style="overflow-wrap:anywhere;min-width:0">${escapeHtml(label)}</span></span>`).join('');
   const activeValues = visible.map(({ label, values }) =>
     `<span style="overflow-wrap:anywhere;min-width:0">${escapeHtml(label)}: ${formatModelTrendValue(values[activeIndex])}</span>`).join('');
-  return `<div class="p-4 ${state.isTokenUsageLoading ? 'opacity-60' : ''}">
+  return `<div class="p-4 ${loading ? 'opacity-60' : ''}">
     <svg data-${key}-chart class="w-full h-56" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="${key}-title">
       ${grid}${labels}${marker}${lines}${hover}
     </svg>

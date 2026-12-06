@@ -1,7 +1,7 @@
 // This factory runs inside the upstream page. Its refresh and pagination requests
 // keep their native request IDs and guards when publishing data to these hooks.
 export function createUsageViewerClient({
-  state, render, getConnectionKey, deriveEndpointUrl, fetchJson,
+  state, render, renderHourly, getConnectionKey, deriveEndpointUrl, fetchJson,
   getErrorMessage, canReadTitles, buildRequestHeaders,
 }) {
   const isolatedHourlyError = 'Hourly output speed is unavailable for isolated API keys.';
@@ -9,6 +9,7 @@ export function createUsageViewerClient({
 
   function connectionChanged() {
     context = null;
+    state.isTokenUsageHourlyLoading = false;
     state.tokenUsageHourlySummary = null;
     state.tokenUsageHourlyError = null;
   }
@@ -26,6 +27,7 @@ export function createUsageViewerClient({
       state.tokenUsageHourlySummary = null;
     }
     context = { key, period, titles: null };
+    state.isTokenUsageHourlyLoading = period === 'today';
     state.tokenUsageHourlyError = null;
   }
 
@@ -37,23 +39,29 @@ export function createUsageViewerClient({
   }
 
   function refreshFailed(message) {
+    state.isTokenUsageHourlyLoading = false;
     state.tokenUsageHourlySummary = null;
     state.tokenUsageHourlyError = message;
   }
 
-  async function settle(nativeRequests, usageUrl, period, isCurrentRequest) {
-    if (period !== 'today') return Promise.allSettled(nativeRequests);
-    const results = await Promise.allSettled([...nativeRequests, fetchHourly(usageUrl, period)]);
-    const hourly = results.pop();
-    if (isCurrentRequest()) {
-      if (hourly.status === 'rejected') refreshFailed(getErrorMessage(hourly.reason));
-      else if (state.isolateApiKeyUsage) refreshFailed(isolatedHourlyError);
-      else {
-        state.tokenUsageHourlySummary = hourly.value;
-        state.tokenUsageHourlyError = null;
-      }
+  async function publishHourly(nativeResults, usageUrl, period, isCurrentRequest) {
+    // The native responses establish key isolation before any global chart can appear.
+    const [, hourly] = await Promise.allSettled([nativeResults, fetchHourly(usageUrl, period)]);
+    if (!isCurrentRequest()) return;
+    if (hourly.status === 'rejected') refreshFailed(getErrorMessage(hourly.reason));
+    else if (state.isolateApiKeyUsage) refreshFailed(isolatedHourlyError);
+    else {
+      state.isTokenUsageHourlyLoading = false;
+      state.tokenUsageHourlySummary = hourly.value;
+      state.tokenUsageHourlyError = null;
     }
-    return results;
+    renderHourly();
+  }
+
+  function settle(nativeRequests, usageUrl, period, isCurrentRequest) {
+    const nativeResults = Promise.allSettled(nativeRequests);
+    if (period === 'today') void publishHourly(nativeResults, usageUrl, period, isCurrentRequest);
+    return nativeResults;
   }
 
   function titlesAllowed() {

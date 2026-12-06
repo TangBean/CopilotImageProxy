@@ -100,7 +100,7 @@ export function rewriteUsageViewer(body, { host, port }) {
   for (const name of ['normalizePeriod', 'resolveUsageUrl', 'deriveEndpointUrl', 'syncTokenUsageConnection',
     'applyUsageIsolation', 'getConnectionKey', 'getEndpointOrigin', 'getErrorMessage',
     'fetchJson', 'buildRequestHeaders', 'renderTokenUsageRangeText', 'renderTokenUsageDailyTrend', 'formatRangeText',
-    'escapeHtml', 'getCostAmount', 'formatChartDate', 'renderError', 'renderEmptyState']) fn(name);
+    'escapeHtml', 'getCostAmount', 'formatChartDate', 'renderError', 'renderEmptyState', 'createIcons']) fn(name);
   for (const name of ['state', 'contentArea', 'endpointUrlInput', 'currentEndpointOrigin', 'VALID_PERIODS',
     'DEFAULT_TOKEN_USAGE_PERIOD']) variableIn(block, name);
   const select = initializerIn(block, 'tokenUsagePeriodSelect');
@@ -141,7 +141,7 @@ export function rewriteUsageViewer(body, { host, port }) {
   const spinner = one(render.body.filter(s => s.type === 'IfStatement' && member(s.test, 'state', 'isLoading')), 'usage spinner');
   replace(spinner.test, '(state.isLoading && !state.tokenUsageDailySummary && !state.tokenUsageHourlySummary)');
   for (const condition of [initializerIn(render, 'hasContent'), initializerIn(section, 'hasTokenUsageContent')]) {
-    replace(condition, `Boolean(state.tokenUsageHourlySummary || state.tokenUsageHourlyError || (${sourceOf(condition)}))`);
+    replace(condition, `Boolean(state.isTokenUsageHourlyLoading || state.tokenUsageHourlySummary || state.tokenUsageHourlyError || (${sourceOf(condition)}))`);
   }
   one(nodesIn(section, 'CallExpression', n => n.callee.name === 'renderTokenUsageDailyTrend'), 'daily trend slot');
   for (const [renderer, id] of [['renderTokenUsageModelBreakdown', 'name'], ['renderTokenUsageEventsTable', 'sessionId']]) {

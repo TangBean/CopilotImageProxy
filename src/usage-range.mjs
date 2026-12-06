@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads';
 import { resolveUsageDatabasePath } from './usage-db-path.mjs';
 
 const DAY_MS = 86400000;
@@ -66,7 +67,7 @@ async function openUsageDatabase(path, options) {
   return new DatabaseSync(path, options);
 }
 
-async function readUsageDatabase(sqliteDbPath, openDatabase, read) {
+export async function executeUsageQuery(sqliteDbPath, query, openDatabase = openUsageDatabase) {
   let db;
   try {
     const dbPath = resolveUsageDatabasePath({ sqliteDbPath });
@@ -78,7 +79,9 @@ async function readUsageDatabase(sqliteDbPath, openDatabase, read) {
       throw new UsageRangeError(501, 'usage_range_unavailable',
         'Usage aggregation requires a compatible token_usage_events schema.');
     }
-    const result = read(db);
+    const result = query.pathname === '/token-usage/hourly'
+      ? getUsageHours(db, query.range)
+      : getUsageRange(db, query.pathname, new URLSearchParams(query.params), query.range);
     db.exec('COMMIT');
     return result;
   } catch (error) {
@@ -96,55 +99,107 @@ export function getUsagePeriod(params) {
   return params.get('period');
 }
 
-export function readUsageRange(pathname, params, range, sqliteDbPath, openDatabase = openUsageDatabase) {
-  return readUsageDatabase(sqliteDbPath, openDatabase, (db) => {
-    const dataStartMs = db.prepare('SELECT MIN(created_at_ms) AS start_ms FROM token_usage_events').get().start_ms;
-    const base = { period: 'custom', range: rangePayload(range), data_start_ms: dataStartMs };
-    if (pathname === '/token-usage/events' || pathname === '/token-usage/sessions') {
-      return { ...base, ...getUsagePage(db, range, params, pathname.endsWith('/sessions')) };
-    }
-    const result = {
-      ...base, byModel: getModelSummaries(db, range),
-      totals: totalsFromRow(getTotalsRow(db, range), getCostRows(db, range)),
-    };
-    if (pathname === '/token-usage/daily') {
-      result.days = [{
-        date: range.date, start_ms: range.startMs, end_ms: range.endMs,
-        byModel: result.byModel, totals: result.totals,
-      }];
-    }
-    return result;
-  });
+export function readUsageRange(pathname, params, range, sqliteDbPath, { signal, openDatabase } = {}) {
+  const query = { pathname, params: params.toString(), range };
+  return queryUsage(sqliteDbPath, query, signal, openDatabase);
 }
 
-export function createUsageHourlyReader({ sqliteDbPath = null } = {}, { openDatabase = openUsageDatabase } = {}) {
-  return async (upstreamRange) => {
+function getUsageRange(db, pathname, params, range) {
+  const dataStartMs = db.prepare('SELECT MIN(created_at_ms) AS start_ms FROM token_usage_events').get().start_ms;
+  const base = { period: 'custom', range: rangePayload(range), data_start_ms: dataStartMs };
+  if (pathname === '/token-usage/events' || pathname === '/token-usage/sessions') {
+    return { ...base, ...getUsagePage(db, range, params, pathname.endsWith('/sessions')) };
+  }
+  const result = {
+    ...base, byModel: getModelSummaries(db, range),
+    totals: totalsFromRow(getTotalsRow(db, range), getCostRows(db, range)),
+  };
+  if (pathname === '/token-usage/daily') {
+    result.days = [{
+      date: range.date, start_ms: range.startMs, end_ms: range.endMs,
+      byModel: result.byModel, totals: result.totals,
+    }];
+  }
+  return result;
+}
+
+function isTimestamp(value) {
+  return Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime());
+}
+
+export function createUsageHourlyReader({ sqliteDbPath = null } = {}, { openDatabase } = {}) {
+  return async (upstreamRange, signal) => {
     const range = { startMs: upstreamRange?.start_ms, endMs: upstreamRange?.end_ms };
-    if (![range.startMs, range.endMs].every((value) => Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime())) ||
+    if (!isTimestamp(range.startMs) || !isTimestamp(range.endMs) ||
         range.endMs < range.startMs || range.endMs - range.startMs > DAY_MS) {
       throw new UsageRangeError(502, 'usage_hourly_unavailable', 'Upstream Today usage did not provide a valid day range.');
     }
-    return readUsageDatabase(sqliteDbPath, openDatabase, (db) => {
-      const hours = Array.from({ length: 24 }, (_, index) => ({
-        hour: `${String(index).padStart(2, '0')}:00`,
-        start_ms: range.startMs + index * HOUR_MS,
-        end_ms: range.startMs + (index + 1) * HOUR_MS,
-        byModel: [],
-      }));
-      for (const row of getModelTimingRows(db, range, true)) {
-        hours[row.hour].byModel.push({
-          model: stringFromRow(row, 'model') || 'unknown',
-          output_tokens_per_second: nullableNumberFromRow(row, 'output_tokens_per_second'),
-        });
-      }
-      const byModel = db.prepare(`
-        SELECT model FROM token_usage_events
-        WHERE created_at_ms >= ? AND created_at_ms < ?
-        GROUP BY model ORDER BY COALESCE(SUM(total_tokens), 0) DESC, model ASC
-      `).all(range.startMs, range.endMs).map(row => ({ model: stringFromRow(row, 'model') || 'unknown' }));
-      return { period: 'today', range: rangePayload(range), hours, byModel };
-    });
+    return queryUsage(sqliteDbPath, { pathname: '/token-usage/hourly', range }, signal, openDatabase);
   };
+}
+
+function getUsageHours(db, range) {
+  const hours = Array.from({ length: 24 }, (_, index) => ({
+    hour: `${String(index).padStart(2, '0')}:00`,
+    start_ms: range.startMs + index * HOUR_MS,
+    end_ms: range.startMs + (index + 1) * HOUR_MS,
+    byModel: [],
+  }));
+  for (const row of getModelTimingRows(db, range, true)) {
+    hours[row.hour].byModel.push({
+      model: stringFromRow(row, 'model') || 'unknown',
+      output_tokens_per_second: nullableNumberFromRow(row, 'output_tokens_per_second'),
+    });
+  }
+  const byModel = db.prepare(`
+    SELECT model FROM token_usage_events
+    WHERE created_at_ms >= ? AND created_at_ms < ?
+    GROUP BY model ORDER BY COALESCE(SUM(total_tokens), 0) DESC, model ASC
+  `).all(range.startMs, range.endMs).map(row => ({ model: stringFromRow(row, 'model') || 'unknown' }));
+  return { period: 'today', range: rangePayload(range), hours, byModel };
+}
+
+// Keep synchronous dashboard reads off the HTTP thread and limit simultaneous database work.
+let usageWorker;
+let queryQueue = Promise.resolve();
+
+function createUsageWorker() {
+  const worker = new Worker(new URL('./usage-query-worker.mjs', import.meta.url), { execArgv: [] });
+  const slot = { worker, pending: null };
+  worker.on('message', ({ result, error }) => {
+    const { resolve, reject } = slot.pending;
+    slot.pending = null;
+    worker.unref();
+    if (error) reject(new UsageRangeError(error.status, error.type, error.message));
+    else resolve(result);
+  });
+  const stopped = () => {
+    if (usageWorker !== slot) return;
+    usageWorker = null;
+    slot.pending?.reject(new UsageRangeError(503, 'usage_range_unavailable', 'The usage query worker stopped.'));
+    slot.pending = null;
+  };
+  worker.once('error', stopped);
+  worker.once('exit', stopped);
+  worker.unref();
+  return slot;
+}
+
+function queryUsage(sqliteDbPath, query, signal, openDatabase) {
+  if (openDatabase) return executeUsageQuery(sqliteDbPath, query, openDatabase);
+  const task = queryQueue.then(() => {
+    signal?.throwIfAborted();
+    try {
+      const slot = usageWorker ??= createUsageWorker();
+      slot.worker.postMessage({ ...query, path: resolveUsageDatabasePath({ sqliteDbPath }) });
+      slot.worker.ref();
+      return new Promise((resolve, reject) => { slot.pending = { resolve, reject }; });
+    } catch {
+      throw new UsageRangeError(503, 'usage_range_unavailable', 'Cannot start the usage query.');
+    }
+  });
+  queryQueue = task.then(() => {}, () => {});
+  return task;
 }
 
 function rangePayload(range) {

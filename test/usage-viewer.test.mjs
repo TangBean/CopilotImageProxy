@@ -46,6 +46,18 @@ async function dashboardPage(path, source = html, initialDaily = null, initialHo
     'page-tabs', 'usage-tab', 'subscriptions-tab', 'models-tab', 'token-usage-period-field', 'fetch-button']) element(id);
   elements.get('fetch-button').querySelector = () => ({ textContent: '' });
   for (const tab of ['usage', 'subscriptions', 'models']) elements.get(`${tab}-tab`).dataset.tab = tab;
+  const content = elements.get('content-area');
+  let markup = '';
+  let fullRenders = 0;
+  Object.defineProperty(content, 'innerHTML', {
+    get: () => markup,
+    set(html) { markup = html; fullRenders++; },
+  });
+  content.querySelector = selector => {
+    assert.equal(selector, '[data-output-speed-panel]');
+    const panel = outputSpeedPanel(markup);
+    return panel ? { set outerHTML(html) { markup = markup.replace(panel, () => html); } } : null;
+  };
 
   const select = elements.get('token-usage-period');
   const selectHtml = source.match(/<select\s+id="token-usage-period"[\s\S]*?<\/select>/)?.[0];
@@ -112,6 +124,7 @@ async function dashboardPage(path, source = html, initialDaily = null, initialHo
       }
       requests.push(url);
       requestHeaders.push(init?.headers || {});
+      if (options.nativeGate && tokenUsagePaths.includes(url.pathname)) await options.nativeGate;
       if (url.searchParams.get('page') === '2' && options.pageGate) await options.pageGate;
       assert.ok(['/usage', '/models', ...tokenUsagePaths, '/token-usage/hourly'].some((path) => url.pathname.endsWith(path)), url.href);
       const headers = new Headers();
@@ -163,6 +176,7 @@ async function dashboardPage(path, source = html, initialDaily = null, initialHo
     get state() { return sandbox.viewer.state; },
     get url() { return window.location; },
     get rendered() { return elements.get('content-area').innerHTML; },
+    get fullRenders() { return fullRenders; },
     get periodHidden() { return elements.get('token-usage-period-field').hidden; },
     setDaily(data) { daily = structuredClone(data); dailyFailure = null; },
     setHourly(data) { hourly = structuredClone(data); hourlyFailure = null; },
@@ -937,6 +951,41 @@ test('Today refresh retains the graph while loading, adds current-hour data and 
   assert.doesNotMatch(panel, /<circle|role="alert"/);
 });
 
+test('Today publishes native usage, sessions and events while the hourly chart is pending', async () => {
+  const view = await dashboardPage('?period=today', html, dailyFixture, hourlySummary({ 12: { alpha: 11 } }), {
+    summary: dailyFixture, sessions: ['sample-session'], fetchTitles: async () => Response.json({ 'sample-session': 'Example title' }),
+  });
+  const release = view.pauseHourly();
+  await view.submit();
+  assertTokenUsageRequests(view.requests, 'today');
+  assert.equal(view.state.isTokenUsageLoading, false);
+  assert.equal(view.state.isTokenUsageHourlyLoading, true);
+  assert.match(view.rendered, /title="model-alpha">model-alpha<\/td>/);
+  assert.equal((view.rendered.match(/title="sample-session">Example title<\/td>/g) ?? []).length, 2);
+  assert.match(outputSpeedPanel(view.rendered), /Loading\.\.\./);
+  const renders = view.fullRenders;
+  const requests = view.requests.length;
+  await release();
+  assert.equal(view.fullRenders, renders);
+  assert.equal(view.requests.length, requests);
+  assert.equal(view.state.isTokenUsageHourlyLoading, false);
+  assert.match(outputSpeedPanel(view.rendered), /alpha: 11/);
+});
+
+test('an early global hourly result waits for native isolation before display', async () => {
+  let releaseNative;
+  const options = { isolated: true, nativeGate: new Promise(resolve => { releaseNative = resolve; }) };
+  const view = await dashboardPage('?period=today&endpoint=/usage', html, dailyFixture, hourlySummary({ 12: { global: 99 } }), options);
+  assert.ok(view.requests.some(url => url.pathname === '/token-usage/hourly'));
+  assert.equal(view.state.tokenUsageHourlySummary, null);
+  assert.doesNotMatch(view.rendered, /global: 99/);
+  releaseNative();
+  await new Promise(setImmediate);
+  assert.equal(view.state.isolateApiKeyUsage, true);
+  assert.equal(view.state.tokenUsageHourlySummary, null);
+  assert.match(outputSpeedPanel(view.rendered), /unavailable for isolated API keys/i);
+});
+
 test('Today speed data remains available when the independent daily request fails', async () => {
   const view = await dashboardPage('?period=today&endpoint=%2Fusage', html, dailyFixture,
     hourlySummary({ 12: { alpha: 11 } }));
@@ -958,15 +1007,16 @@ test('a different Today endpoint or credential clears previous hourly data befor
     else view.setCredential('different-credential');
     await view.submit();
     assert.equal(view.state.tokenUsageHourlySummary, null, change);
-    assert.equal(view.state.isTokenUsageLoading, true, change);
+    assert.equal(view.state.isTokenUsageLoading, false, change);
+    assert.equal(view.state.isTokenUsageHourlyLoading, true, change);
     assert.doesNotMatch(view.rendered, /data-output-speed-chart|old: 1/, change);
     await release();
     assert.match(outputSpeedPanel(view.rendered), /fresh: 2/, change);
   }
 });
 
-test('older hourly requests cannot restore stale data or errors after period, endpoint or credential changes', async () => {
-  for (const change of ['period', 'endpoint', 'credential', 'empty-endpoint']) {
+test('older hourly requests cannot restore stale data or errors after another refresh or connection change', async () => {
+  for (const change of ['refresh', 'period', 'endpoint', 'credential', 'empty-endpoint']) {
     const view = await dashboardPage('?period=today&endpoint=%2Fusage', html, dailyFixture,
       hourlySummary({ 12: { old: 1 } }));
     if (change === 'credential') view.failHourly('stale credential error');

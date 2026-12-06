@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createUsageHourlyReader, UsageRangeError } from '../src/usage-range.mjs';
-import { createUsageDb } from './helpers/usage-db.mjs';
+import { createUsageDb, createUsageRangeReader } from './helpers/usage-db.mjs';
 
 const HOUR = 3600000;
 const start = Date.parse('2026-11-08T16:00:00Z');
@@ -111,6 +111,26 @@ test('invalid upstream Today ranges fail before opening SQLite', async () => {
     await assert.rejects(read(input), (error) => error instanceof UsageRangeError && error.status === 502 && error.type === 'usage_hourly_unavailable');
   }
   assert.equal(opened, false);
+});
+
+test('hourly and relative-day queries allow the HTTP thread to run and skip cancelled reads in the queue', async (t) => {
+  const { db, path } = await createUsageDb(t, [{ ...completed, created_at_ms: start, request_id: 'sample' }]);
+  const hourly = createUsageHourlyReader({ sqliteDbPath: path });
+  const relative = createUsageRangeReader({ sqliteDbPath: path }, { now: () => start + 24 * HOUR });
+  for (const read of [
+    (signal) => hourly(range, signal),
+    (signal) => relative('/token-usage', new URLSearchParams({ period: '-1d' }), signal),
+  ]) {
+    db.exec('BEGIN EXCLUSIVE');
+    const controller = new AbortController();
+    const release = new Promise((resolve) => setTimeout(() => { db.exec('ROLLBACK'); resolve(); }, 60));
+    const reads = Promise.allSettled([read(), read(controller.signal), release]);
+    controller.abort();
+    const [active, cancelled] = await reads;
+    assert.equal(active.status, 'fulfilled', active.reason?.message);
+    assert.deepEqual(active.value.byModel.map(row => row.model), ['model-a']);
+    assert.equal(cancelled.reason?.name, 'AbortError');
+  }
 });
 
 test('hourly refreshes see new committed data through read-only connections without changing database or WAL bytes', async (t) => {

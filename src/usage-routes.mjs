@@ -84,7 +84,7 @@ function localUsageRoute(read, headers, preflight) {
           !Number.isSafeInteger(page.range?.start_ms) || !Number.isSafeInteger(page.range?.end_ms)) {
         throw new UsageRangeError(502, 'usage_scope_unavailable', 'Upstream did not return a valid Today usage page.');
       }
-      const usage = await read(page.range);
+      const usage = await read(page.range, signal);
       signal.throwIfAborted();
       return jsonReply(200, headers, usage);
     },
@@ -119,7 +119,7 @@ export function createUsageRouter(config) {
           readResponse: (incoming, headers, signal) => viewerReply(incoming, headers, signal, config, range !== null) };
       }
       if (range === null) return null;
-      const read = () => readUsageRange(path, params, range, config.sqliteDbPath);
+      const read = (_upstreamRange, signal) => readUsageRange(path, params, range, config.sqliteDbPath, { signal });
       return localUsageRoute(read, usageHeaders(req.headers.origin, preflight), preflight);
     } catch (error) {
       const reply = usageErrorReply(error, usageHeaders(req.headers.origin, false));

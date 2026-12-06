@@ -7,10 +7,10 @@ import { getUsagePeriod, readUsageRange, resolveRelativeDayRange } from '../../s
 export function createUsageRangeReader({ sqliteDbPath = null, usageTimezone = '+08:00' } = {}, {
   now = () => Date.now(), openDatabase,
 } = {}) {
-  return async (pathname, params) => {
+  return async (pathname, params, signal) => {
     const range = resolveRelativeDayRange(getUsagePeriod(params), usageTimezone, now);
     if (range === null) return null;
-    return readUsageRange(pathname, params, range, sqliteDbPath, openDatabase);
+    return readUsageRange(pathname, params, range, sqliteDbPath, { openDatabase, signal });
   };
 }
 

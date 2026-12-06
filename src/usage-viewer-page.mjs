@@ -56,6 +56,12 @@ export function installUsageViewer(createClient) {
 
   const client = createClient({
     state, render, getConnectionKey, deriveEndpointUrl, fetchJson, getErrorMessage, buildRequestHeaders,
+    renderHourly() {
+      const panel = contentArea.querySelector('[data-output-speed-panel]');
+      if (!panel) return;
+      panel.outerHTML = renderOutputSpeedTrend(state.tokenUsageHourlySummary, state.tokenUsageHourlyError);
+      createIcons();
+    },
     canReadTitles: () => currentEndpointOrigin === window.location.origin &&
       getEndpointOrigin(endpointUrlInput.value.trim()) === window.location.origin,
   });
