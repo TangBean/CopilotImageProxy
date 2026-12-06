@@ -149,7 +149,7 @@ Invoke-RestMethod 'http://127.0.0.1:4142/healthz'
 选择非 Today 周期时，原有 Token Usage Over Time 下方依次显示 Output speed (tokens/s) 和 Cost (USD) 面板。
 原生周期和代理 `-Nd` 均适用；`-Nd` 仍表示 N 天前的单个自然日，因此显示一个点。
 每个模型各有一条线；Cost (USD) 还提供 Total 汇总曲线，颜色与 Token Usage Over Time 的 Total 相同。模型颜色由名称确定，图例完整保留并自动换行。
-模型表和速度趋势图都使用官方的 `output_tokens_per_second`。每个点用该模型有效请求的输出 token 总数，除以这些请求从首个输出到结束的总秒数。比如，一个请求耗时 5 秒，在第 3 秒首次输出，累计输出 100 个 token，速度就是 50 tokens/s。
+模型表和速度趋势图都使用官方的 `output_tokens_per_second`。上游用 `first_token_ms` 记录首个符合条件的事件，例如开始推理、产生正文或输出工具参数。每个点用该模型有效请求的输出 token 总数，除以这些请求的 `duration_ms - first_token_ms` 合计秒数。例如，一个请求共耗时 5 秒，在第 3 秒开始推理，最终输出 100 个 token，速度就是 50 tokens/s。
 原生周期的每日图直接读取上游 `/token-usage/daily` 的 `days[].byModel[]`。Today 小时图和相对日使用相同算法读取本地用量记录。缺失速度时显示 `—` 并断线，真实的 0 保持为 0，单点也可见。
 两个新图的布局、绘图区尺寸、图下图例和日期数值栏与原图一致。各自的 Filters 仅包含 Metric 按钮：All 展示全部曲线，点击模型或 Cost 的 Total 仅显示对应曲线并调整纵轴；没有 Model 下拉框。
 悬停某天可查看当前可见模型的值，点击日期可更新虚线标记和图下数值栏。单位只写在标题中，图内数值不重复单位；纵轴从 0 开始，保留异常峰值。

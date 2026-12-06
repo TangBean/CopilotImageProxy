@@ -21,7 +21,7 @@ test('hourly speeds weight complete requests and assign cross-hour usage to its 
     { ...completed, created_at_ms: start + 11 * HOUR + 1, request_id: 'multi',
       output_tokens: 20, first_token_ms: 200, duration_ms: 2200 },
     { ...completed, created_at_ms: start + 11 * HOUR, request_id: 'single', output_tokens: 20 },
-    { ...completed, created_at_ms: end - 1, request_id: 'other', model: 'model-b', output_tokens: 5 },
+    { ...completed, created_at_ms: end - 1, request_id: 'other', model: 'model-b', output_tokens: 5, total_tokens: 500 },
     { ...completed, created_at_ms: end, request_id: 'at-cutoff', model: 'future' },
     { ...completed, created_at_ms: start + 12 * HOUR, request_id: 'future', model: 'future' },
   ]);
@@ -32,7 +32,7 @@ test('hourly speeds weight complete requests and assign cross-hour usage to its 
   assert.equal(result.range.start_utc, '2026-11-08T16:00:00.000Z');
   assert.equal(result.hours.length, 24);
   assert.deepEqual(result.hours.map((hour) => hour.hour), Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`));
-  assert.deepEqual(result.byModel, [{ model: 'model-a' }, { model: 'model-b' }]);
+  assert.deepEqual(result.byModel, [{ model: 'model-b' }, { model: 'model-a' }]);
   assert.deepEqual(result.hours[0].byModel, [singleRequestSpeed]);
   assert.deepEqual(result.hours[11].byModel, [
     { model: 'model-a', output_tokens_per_second: 50 / 3 },

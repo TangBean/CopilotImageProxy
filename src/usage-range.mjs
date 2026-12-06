@@ -137,10 +137,12 @@ export function createUsageHourlyReader({ sqliteDbPath = null } = {}, { openData
           output_tokens_per_second: nullableNumberFromRow(row, 'output_tokens_per_second'),
         });
       }
-      return {
-        period: 'today', range: rangePayload(range), hours,
-        byModel: getModelRows(db, range).map((row) => ({ model: stringFromRow(row, 'model') || 'unknown' })),
-      };
+      const byModel = db.prepare(`
+        SELECT model FROM token_usage_events
+        WHERE created_at_ms >= ? AND created_at_ms < ?
+        GROUP BY model ORDER BY COALESCE(SUM(total_tokens), 0) DESC, model ASC
+      `).all(range.startMs, range.endMs).map(row => ({ model: stringFromRow(row, 'model') || 'unknown' }));
+      return { period: 'today', range: rangePayload(range), hours, byModel };
     });
   };
 }
@@ -361,7 +363,7 @@ function getModelTimingRows(db, range, hourly = false) {
         SUM(e.output_tokens) AS output_tokens,
         MAX(e.first_token_ms) AS first_token_ms,
         MAX(e.duration_ms) AS duration_ms
-      FROM selected_requests r CROSS JOIN token_usage_events e USING (request_id)
+      FROM selected_requests r JOIN token_usage_events e USING (request_id)
       GROUP BY e.request_id
       HAVING COUNT(DISTINCT e.model) = 1
         AND COUNT(e.first_token_ms) = COUNT(*)
