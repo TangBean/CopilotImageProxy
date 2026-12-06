@@ -146,12 +146,11 @@ Invoke-RestMethod 'http://127.0.0.1:4142/healthz'
 
 ### 按模型查看速度和成本趋势
 
-选择非 Today 周期时，原有 Token Usage Over Time 下方依次增加独立的 Output speed (tokens/s) 和 Cost (USD) 面板。
+选择非 Today 周期时，原有 Token Usage Over Time 下方依次显示 Output speed (tokens/s) 和 Cost (USD) 面板。
 原生周期和代理 `-Nd` 均适用；`-Nd` 仍表示 N 天前的单个自然日，因此显示一个点。
 每个模型各有一条线；Cost (USD) 还提供 Total 汇总曲线，颜色与 Token Usage Over Time 的 Total 相同。模型颜色由名称确定，图例完整保留并自动换行。
-速度直接取 daily 响应的 `days[].byModel[].output_tokens_per_second`，单位为 tokens/s。
-该值沿用上游的加权计算：`1000 × 有效输出 token 总数 / (duration_ms - first_token_ms) 总和`。
-缺失速度显示 `—` 并断线；真实的 0 保持为 0，单点也可见。
+模型表和速度趋势图都使用官方的 `output_tokens_per_second`。每个点用该模型有效请求的输出 token 总数，除以这些请求从首个输出到结束的总秒数。比如，一个请求耗时 5 秒，在第 3 秒首次输出，累计输出 100 个 token，速度就是 50 tokens/s。
+原生周期的每日图直接读取上游 `/token-usage/daily` 的 `days[].byModel[]`。Today 小时图和相对日使用相同算法读取本地用量记录。缺失速度时显示 `—` 并断线，真实的 0 保持为 0，单点也可见。
 两个新图的布局、绘图区尺寸、图下图例和日期数值栏与原图一致。各自的 Filters 仅包含 Metric 按钮：All 展示全部曲线，点击模型或 Cost 的 Total 仅显示对应曲线并调整纵轴；没有 Model 下拉框。
 悬停某天可查看当前可见模型的值，点击日期可更新虚线标记和图下数值栏。单位只写在标题中，图内数值不重复单位；纵轴从 0 开始，保留异常峰值。
 图表随周期和刷新更新，三个图的筛选和日期选择互不影响；筛选不新增请求，lifetime 保留全部日期和历史模型。
@@ -167,7 +166,7 @@ Total 使用每日 `days[].totals.costs[]` 中的 USD 汇总，同样保留缺�
 
 Today 显示同样样式的 Output speed (tokens/s) 面板，横轴固定为当天 00:00–23:00，按小时汇总每个模型的速度。没有有效速度数据的小时不画点，并在该处断线；当前小时有数据就显示，随 Refresh 更新，未来小时留空。筛选、悬停、点击小时及刷新行为与每日速度图一致。
 
-`GET /token-usage/hourly?period=today` 使用上游原生 Today 的范围，并从 `sqliteDbPath` 指向的数据库只读统计完整请求；`usageTimezone` 仍只控制相对日。每个有效请求的全部输出 token 和输出耗时归入最后一条用量记录所在小时，再按上述公式加权计算。用量记录跨整点的请求只统计一次；跨 Today 边界、取消或计时不完整的请求按现有完整请求规则排除。
+`GET /token-usage/hourly?period=today` 使用上游原生 Today 的范围，并从 `sqliteDbPath` 指向的数据库只读统计完整请求。`usageTimezone` 仅控制相对日。一个请求有多条用量记录时，输出 token 相加，输出耗时只计一次，归入最后一条记录所在小时。跨 Today 边界、取消或计时不完整的请求不参与速度统计。
 
 小时分桶从上游午夜起每 60 分钟划分，适用于日内 UTC 时差不变的日期（包括当前 `+08:00` 环境）。上游响应没有时区规则，夏令时切换日尚不支持：可能错标自然小时，回拨日的 Today 范围超过 24 小时后会返回 502。不能用代理的 `usageTimezone` 推断上游的夏令时规则。
 

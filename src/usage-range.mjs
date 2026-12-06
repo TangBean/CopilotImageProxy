@@ -42,12 +42,6 @@ function offsetMinutes(value) {
   return (match[1] === '-' ? -1 : 1) * (Number(match[2]) * 60 + Number(match[3]));
 }
 
-export function createRelativeDayRange(period, timezone = '+08:00', now = Date.now()) {
-  const range = resolveRelativeDayRange(period, timezone, () => now);
-  if (range === null) throw invalid('A relative-day period of -Nd or -Nday is required.');
-  return range;
-}
-
 export function resolveRelativeDayRange(period, timezone, clock = Date.now) {
   const canonical = parseRelativeDayPeriod(period);
   if (canonical === null) return null;
@@ -102,16 +96,6 @@ export function getUsagePeriod(params) {
   return params.get('period');
 }
 
-export function createUsageRangeReader({ sqliteDbPath = null, usageTimezone = '+08:00' } = {}, {
-  now = () => Date.now(), openDatabase = openUsageDatabase,
-} = {}) {
-  return async (pathname, params) => {
-    const range = resolveRelativeDayRange(getUsagePeriod(params), usageTimezone, now);
-    if (range === null) return null;
-    return readUsageRange(pathname, params, range, sqliteDbPath, openDatabase);
-  };
-}
-
 export function readUsageRange(pathname, params, range, sqliteDbPath, openDatabase = openUsageDatabase) {
   return readUsageDatabase(sqliteDbPath, openDatabase, (db) => {
     const dataStartMs = db.prepare('SELECT MIN(created_at_ms) AS start_ms FROM token_usage_events').get().start_ms;
@@ -161,7 +145,6 @@ export function createUsageHourlyReader({ sqliteDbPath = null } = {}, { openData
   };
 }
 
-// Query and result semantics follow @jeffreycao/copilot-api v2.7.43 token-usage/store.ts.
 function rangePayload(range) {
   return {
     end_ms: range.endMs,
@@ -363,7 +346,10 @@ function getSessionSummaries(db, range, limit, offset) {
   });
 }
 function getModelTimingRows(db, range, hourly = false) {
-  const bucket = hourly ? `CAST((last_usage_at_ms - :start) / ${HOUR_MS} AS INTEGER)` : null;
+  const bucketOrLatency = hourly
+    ? `CAST((last_usage_at_ms - :start) / ${HOUR_MS} AS INTEGER) AS hour`
+    : 'AVG(first_token_ms) AS average_first_token_ms';
+  const grouping = hourly ? 'model, hour' : 'model';
   return db.prepare(`
     WITH selected_requests AS (
       SELECT DISTINCT request_id FROM token_usage_events
@@ -375,7 +361,7 @@ function getModelTimingRows(db, range, hourly = false) {
         SUM(e.output_tokens) AS output_tokens,
         MAX(e.first_token_ms) AS first_token_ms,
         MAX(e.duration_ms) AS duration_ms
-      FROM selected_requests r JOIN token_usage_events e USING (request_id)
+      FROM selected_requests r CROSS JOIN token_usage_events e USING (request_id)
       GROUP BY e.request_id
       HAVING COUNT(DISTINCT e.model) = 1
         AND COUNT(e.first_token_ms) = COUNT(*)
@@ -386,14 +372,14 @@ function getModelTimingRows(db, range, hourly = false) {
         AND MIN(e.first_token_ms) >= 0
         AND MIN(e.duration_ms) >= MAX(e.first_token_ms)
     )
-    SELECT model, ${hourly ? `${bucket} AS hour,` : ''} AVG(first_token_ms) AS average_first_token_ms,
+    SELECT model, ${bucketOrLatency},
       1000.0 * SUM(CASE WHEN duration_ms > first_token_ms AND output_tokens > 0 THEN output_tokens END)
         / SUM(CASE WHEN duration_ms > first_token_ms AND output_tokens > 0 THEN duration_ms - first_token_ms END)
         AS output_tokens_per_second
     FROM requests
     WHERE first_usage_at_ms >= :start AND last_usage_at_ms < :end
-    GROUP BY model ${hourly ? `, ${bucket}` : ''}
-    ORDER BY model ${hourly ? ', hour' : ''}
+    GROUP BY ${grouping}
+    ORDER BY ${grouping}
   `).all({ ':start': range.startMs, ':end': range.endMs });
 }
 function getModelSummaries(db, range) {

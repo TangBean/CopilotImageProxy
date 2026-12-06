@@ -2,6 +2,17 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getUsagePeriod, readUsageRange, resolveRelativeDayRange } from '../../src/usage-range.mjs';
+
+export function createUsageRangeReader({ sqliteDbPath = null, usageTimezone = '+08:00' } = {}, {
+  now = () => Date.now(), openDatabase,
+} = {}) {
+  return async (pathname, params) => {
+    const range = resolveRelativeDayRange(getUsagePeriod(params), usageTimezone, now);
+    if (range === null) return null;
+    return readUsageRange(pathname, params, range, sqliteDbPath, openDatabase);
+  };
+}
 
 export async function createUsageDb(t, rows = [], { wal = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'copilot-usage-range-'));

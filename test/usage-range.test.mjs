@@ -5,10 +5,10 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  createRelativeDayRange, createUsageHourlyReader, createUsageRangeReader, parseRelativeDayPeriod, UsageRangeError,
+  createUsageHourlyReader, parseRelativeDayPeriod, resolveRelativeDayRange, UsageRangeError,
 } from '../src/usage-range.mjs';
 import { resolveUsageDatabasePath } from '../src/usage-db-path.mjs';
-import { createUsageDb } from './helpers/usage-db.mjs';
+import { createUsageDb, createUsageRangeReader } from './helpers/usage-db.mjs';
 
 const DAY = 86400000;
 const now = Date.parse('2026-01-03T06:34:56Z');
@@ -86,14 +86,14 @@ test('relative-day ranges select one natural day across month, year and leap-day
     ['2024-04-03T08:00:00Z', '-34_D', '2024-02-29'],
     ['2025-03-01T08:00:00Z', '-366d', '2024-02-29'],
   ]) {
-    const range = createRelativeDayRange(period, 'Z', Date.parse(clock));
+    const range = resolveRelativeDayRange(period, 'Z', () => Date.parse(clock));
     assert.equal(range.date, date);
     assert.equal(range.startMs, Date.parse(`${date}T00:00:00Z`));
     assert.equal(range.endMs - range.startMs, DAY);
     assert.equal(range.displayLabel, `${date} (-${parseInt(period.slice(1), 10)} Day)`);
   }
-  const beforeMidnight = createRelativeDayRange('-1day', '+08:00', Date.parse('2026-11-03T15:59:59.999Z'));
-  const atMidnight = createRelativeDayRange('-1day', '+08:00', Date.parse('2026-11-03T16:00:00Z'));
+  const beforeMidnight = resolveRelativeDayRange('-1day', '+08:00', () => Date.parse('2026-11-03T15:59:59.999Z'));
+  const atMidnight = resolveRelativeDayRange('-1day', '+08:00', () => Date.parse('2026-11-03T16:00:00Z'));
   assert.equal(beforeMidnight.date, '2026-11-02');
   assert.equal(atMidnight.date, '2026-11-03');
 });
@@ -103,29 +103,29 @@ test('relative-day ranges accept the local epoch day and reject earlier targets 
     ['+14:00', 840], ['-14:00', -840]]) {
     const clock = Date.parse('2026-11-04T18:45:00Z');
     const days = Math.floor((clock + offset * 60000) / DAY);
-    const range = createRelativeDayRange(`-${days}d`, timezone, clock);
+    const range = resolveRelativeDayRange(`-${days}d`, timezone, () => clock);
     assert.equal(range.date, '1970-01-01', timezone);
     assert.equal(range.startMs, 0 - offset * 60000, timezone);
     assert.equal(range.endMs, DAY - offset * 60000, timezone);
     for (const period of [`-${days + 1}d`, '-99999999d', '-9007199254740991day', '-9007199254740992d',
       `-${'9'.repeat(400)}d`]) {
-      assert.throws(() => createRelativeDayRange(period, timezone, clock), invalidRequest, `${timezone} ${period}`);
+      assert.throws(() => resolveRelativeDayRange(period, timezone, () => clock), invalidRequest, `${timezone} ${period}`);
     }
   }
 });
 
 test('invalid clocks return request errors and valid extreme clocks preserve complete ISO dates', () => {
   for (const clock of [NaN, Infinity, -Infinity, 8640000000000001, -8640000000000001, '2026-01-01']) {
-    assert.throws(() => createRelativeDayRange('-34d', 'Z', clock), invalidRequest);
+    assert.throws(() => resolveRelativeDayRange('-34d', 'Z', () => clock), invalidRequest);
   }
   for (const timezone of ['-14:00', 'Z', '+14:00']) {
-    const range = createRelativeDayRange('-1d', timezone, 8640000000000000);
+    const range = resolveRelativeDayRange('-1d', timezone, () => 8640000000000000);
     assert.match(range.date, /^\+\d{6}-\d{2}-\d{2}$/);
     assert.ok(Number.isFinite(new Date(range.startMs).getTime()));
     assert.ok(Number.isFinite(new Date(range.endMs).getTime()));
   }
-  assert.throws(() => createRelativeDayRange('-1d', 'Z', Date.parse('1970-01-01T12:00:00Z')), invalidRequest);
-  assert.equal(createRelativeDayRange('-1d', 'Z', Date.parse('1970-01-02T00:00:00Z')).date, '1970-01-01');
+  assert.throws(() => resolveRelativeDayRange('-1d', 'Z', () => Date.parse('1970-01-01T12:00:00Z')), invalidRequest);
+  assert.equal(resolveRelativeDayRange('-1d', 'Z', () => Date.parse('1970-01-02T00:00:00Z')).date, '1970-01-01');
 });
 
 test('relative-day range boundaries follow +08:00, Z, -05:00 and +05:30', () => {
@@ -136,7 +136,7 @@ test('relative-day range boundaries follow +08:00, Z, -05:00 and +05:30', () => 
     ['-05:00', '2026-11-01', '2026-11-01T05:00:00Z'],
     ['+05:30', '2026-11-02', '2026-11-01T18:30:00Z'],
   ]) {
-    assert.deepEqual(createRelativeDayRange('-2 Day', timezone, clock), {
+    assert.deepEqual(resolveRelativeDayRange('-2 Day', timezone, () => clock), {
       startMs: Date.parse(startUtc), endMs: Date.parse(startUtc) + DAY,
       date, displayLabel: `${date} (-2 Day)`,
     });
@@ -292,7 +292,7 @@ test('daily and summary costs preserve nanos, zero, unknown prices and separate 
 test('configured timezones change the exact natural day read by all endpoints', async (t) => {
   const clock = Date.parse('2026-11-03T18:45:00Z');
   for (const usageTimezone of ['+08:00', 'Z', '-05:00', '+05:30']) {
-    const range = createRelativeDayRange('-34d', usageTimezone, clock);
+    const range = resolveRelativeDayRange('-34d', usageTimezone, () => clock);
     const { path } = await createUsageDb(t, [
       { created_at_ms: range.startMs - 1, total_tokens: 100 },
       { created_at_ms: range.startMs, total_tokens: 1 },

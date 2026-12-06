@@ -11,6 +11,7 @@ const start = Date.parse('2026-11-08T16:00:00Z');
 const end = start + 11.5 * HOUR;
 const range = { start_ms: start, end_ms: end };
 const completed = { first_token_ms: 100, duration_ms: 1100, request_outcome: 'completed', output_tokens: 10 };
+const singleRequestSpeed = { model: 'model-a', output_tokens_per_second: 10 };
 const unavailable = (error) => error instanceof UsageRangeError && error.status === 501 && error.type === 'usage_range_unavailable';
 
 test('hourly speeds weight complete requests and assign cross-hour usage to its last record', async (t) => {
@@ -32,7 +33,7 @@ test('hourly speeds weight complete requests and assign cross-hour usage to its 
   assert.equal(result.hours.length, 24);
   assert.deepEqual(result.hours.map((hour) => hour.hour), Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`));
   assert.deepEqual(result.byModel, [{ model: 'model-a' }, { model: 'model-b' }]);
-  assert.deepEqual(result.hours[0].byModel, [{ model: 'model-a', output_tokens_per_second: 10 }]);
+  assert.deepEqual(result.hours[0].byModel, [singleRequestSpeed]);
   assert.deepEqual(result.hours[11].byModel, [
     { model: 'model-a', output_tokens_per_second: 50 / 3 },
     { model: 'model-b', output_tokens_per_second: 5 },
@@ -56,6 +57,8 @@ test('hourly aggregation excludes partial Today requests and invalid timing with
       { request_id: 'outcome-missing', request_outcome: null },
       { request_id: 'first-missing', first_token_ms: null },
       { request_id: 'duration-missing', duration_ms: null },
+      { request_id: 'duration-negative', duration_ms: -1 },
+      { request_id: 'duration-zero', duration_ms: 0 },
       { request_id: 'negative', first_token_ms: -1 },
       { request_id: 'backwards', duration_ms: 50 },
       { request_id: null },
@@ -67,7 +70,7 @@ test('hourly aggregation excludes partial Today requests and invalid timing with
   ];
   const { path } = await createUsageDb(t, rows);
   const result = await createUsageHourlyReader({ sqliteDbPath: path })(range);
-  assert.deepEqual(result.hours[0].byModel, [{ model: 'model-a', output_tokens_per_second: 10 }]);
+  assert.deepEqual(result.hours[0].byModel, [singleRequestSpeed]);
   assert.deepEqual(result.hours[1].byModel, []);
   for (const hour of [2, 3]) {
     assert.deepEqual(result.hours[hour].byModel, [{ model: 'model-a', output_tokens_per_second: null }]);
@@ -93,7 +96,7 @@ test('a complete day includes the last millisecond and excludes the next midnigh
     { ...completed, created_at_ms: start + 24 * HOUR, request_id: 'next', model: 'next-day' },
   ]);
   const result = await createUsageHourlyReader({ sqliteDbPath: path })({ start_ms: start, end_ms: start + 24 * HOUR });
-  assert.deepEqual(result.hours[23].byModel, [{ model: 'model-a', output_tokens_per_second: 10 }]);
+  assert.deepEqual(result.hours[23].byModel, [singleRequestSpeed]);
   assert.deepEqual(result.byModel, [{ model: 'model-a' }]);
 });
 
@@ -124,7 +127,7 @@ test('hourly refreshes see new committed data through read-only connections with
   assert.deepEqual((await read(range)).hours[11].byModel, []);
   fixture.insert({ ...completed, created_at_ms: end - 1, request_id: 'new' });
   const before = await Promise.all([fixture.path, `${fixture.path}-wal`].map((path) => readFile(path)));
-  assert.deepEqual((await read(range)).hours[11].byModel, [{ model: 'model-a', output_tokens_per_second: 10 }]);
+  assert.deepEqual((await read(range)).hours[11].byModel, [singleRequestSpeed]);
   const after = await Promise.all([fixture.path, `${fixture.path}-wal`].map((path) => readFile(path)));
   assert.deepEqual(after, before);
   assert.ok(connections.every((db) => !db.isOpen));

@@ -137,6 +137,7 @@ async function dashboardPage(path, source = html, initialDaily = null, initialHo
         empty.items = options.sessions.map((id) => ({ ...emptyTotals, model: id, session_id: id }));
       }
       const payload = url.pathname === '/usage' ? { quota_snapshots: {} } : url.pathname === '/models' ? { data: [] }
+        : url.pathname.endsWith('/token-usage') && options.summary ? options.summary
         : url.pathname === '/token-usage/daily' && daily ? daily : empty;
       return { ok: true, headers, json: async () => payload };
     },
@@ -631,6 +632,32 @@ test('real dashboard render flow places independent speed and cost panels after 
   assert.doesNotMatch(today.rendered, /Token Usage Over Time|data-cost-panel/);
 });
 
+test('model table and daily and hourly charts use upstream output speed', async () => {
+  const byModel = [
+    { model: 'astra', average_first_token_ms: 16000, output_tokens_per_second: 2750.1 },
+    { model: 'missing', average_first_token_ms: 16000, output_tokens_per_second: null },
+  ];
+  const daily = { ...dailyFixture, byModel, days: [{ ...dailyFixture.days[0], byModel }] };
+  const hourly = hourlySummary({ 16: { astra: 2662.14, missing: null } });
+  const path = '?endpoint=/usage&period=this_week';
+  const native = await dashboardPage(path, original.toString(), daily, hourly, { summary: daily });
+  const view = await dashboardPage(path, html, daily, hourly, { summary: daily });
+  const modelTable = rendered => rendered.match(/<table class="data-table breakdown-table[^>]*>[\s\S]*?<\/table>/)?.[0];
+  const assertTable = () => {
+    const table = modelTable(view.rendered);
+    assert.equal(table, modelTable(native.rendered));
+    assert.match(table, />Output speed<\/th>/);
+    assert.match(table, /16\.00 s<\/td>\s*<td[^>]*>2750\.1 tok\/s<\/td>/);
+    assert.match(table, /16\.00 s<\/td>\s*<td[^>]*>—<\/td>/);
+  };
+  assertTable();
+  assert.deepEqual(tooltips(outputSpeedPanel(view.rendered)), ['11/01\nastra: 2750.1\nmissing: —']);
+  await native.selectPeriod('today');
+  await view.selectPeriod('today');
+  assertTable();
+  assert.equal(tooltips(outputSpeedPanel(view.rendered))[16], '16:00\nastra: 2662.14\nmissing: —');
+});
+
 test('actual upstream model and metric handlers re-render without filtering either new panel', async () => {
   const view = await dashboardPage('?period=last_7_days&endpoint=%2Fusage', html, dailyFixture);
   const firstRender = view.rendered;
@@ -973,9 +1000,11 @@ test('formatting changes in the upstream dashboard preserve initialization, refr
     .replace('if (!isCurrentRequest()) return;\n\n            if (summaryResult', 'if (!isCurrentRequest()) return;\n\n\n            if (summaryResult')
     .replace('Promise.allSettled([', 'Promise /* scheduling */ . allSettled( [')
     .replace('Token usage fetch error:', 'Could not load token usage:')
+    .replace('>Output speed</th>', ' data-hint="output > 0">Output\n speed</th>')
     .replace('fetchTokenUsageSessionsPage(page)', 'fetchTokenUsageSessionsPage( page )')
     .replace('</body>', '</BODY>').replaceAll('\n', '\r\n');
   const source = rewriteUsageViewer(Buffer.from(formatted), viewerConfig).toString();
+  assert.ok(source.includes('data-hint="output > 0">Output\r\n speed</th>'));
   const view = await dashboardPage('?period=-1d&endpoint=/usage', source, dailyFixture);
   assert.equal(view.select.value, '-1day');
   assertTrendPanelOrder(view.rendered);
