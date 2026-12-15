@@ -80,17 +80,11 @@ test('managed usage HTTP requests read the database in the child CLI home', {
   await writeFile(configPath, JSON.stringify({ port: proxyPort, usageTimezone: 'Z' }));
   await writeFile(f.binPath, `
     const http = require('node:http');
-    let credits = 300;
     const range = { start_ms: ${midnight}, end_ms: ${midnight + day} };
     http.createServer((req, res) => {
       if (req.url === '/token-usage/events?period=today&page_size=1') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ period: 'today', range, items: [] }));
-      } else if (req.url === '/usage') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ id: 7, token_based_billing: true,
-          quota_reset_date_utc: new Date(Date.now() + 86400000).toISOString().slice(0, 10),
-          quota_snapshots: { premium_interactions: { credits_used: credits++ } } }));
       } else {
         res.writeHead(404);
         res.end();
@@ -124,10 +118,6 @@ test('managed usage HTTP requests read the database in the child CLI home', {
     const [daily, hourly] = await Promise.all([read('/token-usage?period=-1d'), read('/token-usage/hourly?period=today')]);
     assert.deepEqual(daily.byModel.map(row => row.model), ['cli-model']);
     assert.deepEqual(hourly.hours[0].byModel, [{ model: 'cli-model', output_tokens_per_second: 20 }]);
-    const history = join(f.cwd, '.run', 'copilot-credits.sqlite');
-    await until(() => access(history).then(() => true, () => false), 'background credit sample without a dashboard');
-    const credits = await read('/token-usage/credits?period=today');
-    assert.equal(credits.days[0].credits, 1);
   } finally {
     if (manager.exitCode === null && manager.signalCode === null) manager.kill('SIGKILL');
     await exited;

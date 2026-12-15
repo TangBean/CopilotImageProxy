@@ -141,20 +141,9 @@ export function rewriteUsageViewer(body, { host, port }) {
   const spinner = one(render.body.filter(s => s.type === 'IfStatement' && member(s.test, 'state', 'isLoading')), 'usage spinner');
   replace(spinner.test, '(state.isLoading && !state.tokenUsageDailySummary && !state.tokenUsageHourlySummary)');
   for (const condition of [initializerIn(render, 'hasContent'), initializerIn(section, 'hasTokenUsageContent')]) {
-    replace(condition, `Boolean(state.isTokenUsageHourlyLoading || state.tokenUsageHourlySummary || state.tokenUsageHourlyError ||
-      state.isTokenUsageCreditsLoading || state.tokenUsageCredits || state.tokenUsageCreditsError || (${sourceOf(condition)}))`);
+    replace(condition, `Boolean(state.isTokenUsageHourlyLoading || state.tokenUsageHourlySummary || state.tokenUsageHourlyError || (${sourceOf(condition)}))`);
   }
   one(nodesIn(section, 'CallExpression', n => n.callee.name === 'renderTokenUsageDailyTrend'), 'daily trend slot');
-  const costCards = one(nodesIn(section, 'SpreadElement', n =>
-    nodesIn(n.argument, 'CallExpression', call => call.callee.name === 'renderTokenUsageCostMetric').length
-  ), 'cost metric group').argument;
-  const currencyMap = costCards.consequent;
-  const fontSize = currencyMap?.arguments?.[0]?.body?.arguments?.[3];
-  if (currencyMap?.callee?.property?.name !== 'map' || currencyMap.callee.object.type !== 'Identifier' ||
-      fontSize?.type !== 'Identifier') {
-    throw new UsageViewerError('Upstream usage viewer has an incompatible cost metric group.');
-  }
-  replace(costCards, `${client}.withCreditsMetric(${sourceOf(costCards)}, ${currencyMap.callee.object.name}, ${fontSize.name})`);
   for (const [renderer, id] of [['renderTokenUsageModelBreakdown', 'name'], ['renderTokenUsageEventsTable', 'sessionId']]) {
     const table = fn(renderer);
     const cells = [];
