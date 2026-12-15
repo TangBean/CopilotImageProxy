@@ -1,4 +1,5 @@
 import { createSessionTitleReader } from './session-titles.mjs';
+import { creditRange, recordCredits } from './usage-credits.mjs';
 import { createUsageHourlyReader, getUsagePeriod, parseRelativeDayPeriod, readUsageRange, resolveRelativeDayRange, UsageRangeError } from './usage-range.mjs';
 import { readUsageResponse, UsageResponseError } from './usage-response.mjs';
 import { rewriteUsageViewer, UsageViewerError } from './usage-viewer.mjs';
@@ -59,10 +60,10 @@ async function viewerReply(incoming, headers, signal, config, relative) {
   return { status: 200, headers, body };
 }
 
-function localUsageRoute(read, headers, preflight) {
+function localUsageRoute(read, headers, preflight, upstreamPath = scopePath) {
   if (preflight) return { reply: { status: 204, headers } };
   return {
-    upstreamPath: scopePath, headers,
+    upstreamPath, headers,
     async readResponse(incoming, relayHeaders, signal) {
       const isolation = incoming.headers[scopeHeader];
       if (isolation !== undefined) headers[scopeHeader] = isolation;
@@ -77,21 +78,21 @@ function localUsageRoute(read, headers, preflight) {
           'This dashboard feature uses local data and is unavailable for isolated API keys.'), headers);
       }
       if (incoming.statusCode !== 200 || !/(?:\/|\+)json$/.test(responseType(incoming)) || !isUncompressed(incoming)) {
-        throw new UsageRangeError(502, 'usage_scope_unavailable', 'Expected an uncompressed 200 JSON Today usage response from upstream.');
+        throw new UsageRangeError(502, 'usage_scope_unavailable', 'Expected an uncompressed 200 JSON usage response from upstream.');
       }
       const page = await readUsageResponse(incoming, { signal });
-      if (page.period !== 'today' || !Array.isArray(page.items) ||
-          !Number.isSafeInteger(page.range?.start_ms) || !Number.isSafeInteger(page.range?.end_ms)) {
+      if (upstreamPath === scopePath && (page.period !== 'today' || !Array.isArray(page.items) ||
+          !Number.isSafeInteger(page.range?.start_ms) || !Number.isSafeInteger(page.range?.end_ms))) {
         throw new UsageRangeError(502, 'usage_scope_unavailable', 'Upstream did not return a valid Today usage page.');
       }
-      const usage = await read(page.range, signal);
+      const usage = await read(upstreamPath === scopePath ? page.range : page, signal);
       signal.throwIfAborted();
       return jsonReply(200, headers, usage);
     },
   };
 }
 
-export function createUsageRouter(config) {
+export function createUsageRouter(config, creditDbPath) {
   const readTitles = createSessionTitleReader(config.sessionIndexPath);
   const readHourly = createUsageHourlyReader(config);
   return (req, path) => {
@@ -100,10 +101,16 @@ export function createUsageRouter(config) {
     if (path === '/__session-titles') {
       return canRead ? localUsageRoute(readTitles, { 'cache-control': 'no-store' }, preflight) : null;
     }
-    if (!rangePaths.has(path) && path !== '/token-usage/hourly' && path !== '/usage-viewer') return null;
+    if (!rangePaths.has(path) && path !== '/token-usage/hourly' && path !== '/token-usage/credits' && path !== '/usage-viewer') return null;
     const params = new URL(req.url, 'http://localhost').searchParams;
     try {
       const period = getUsagePeriod(params);
+      if (path === '/token-usage/credits') {
+        if (!canRead) throw new UsageRangeError(405, 'invalid_request_error', 'Daily credits support GET only.');
+        const range = creditRange(period ?? 'today', config.usageTimezone);
+        const read = (usage, signal) => recordCredits(usage, range, signal, { creditDbPath, sqliteDbPath: config.sqliteDbPath });
+        return localUsageRoute(read, usageHeaders(req.headers.origin, preflight), preflight, '/usage');
+      }
       if (path === '/token-usage/hourly') {
         if (period !== null && period !== 'today') throw new UsageRangeError(400, 'invalid_request_error', 'Hourly usage supports period=today only.');
         if (!canRead) throw new UsageRangeError(405, 'invalid_request_error', 'Hourly usage supports GET only.');

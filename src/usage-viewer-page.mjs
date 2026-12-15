@@ -62,6 +62,12 @@ export function installUsageViewer(createClient) {
       panel.outerHTML = renderOutputSpeedTrend(state.tokenUsageHourlySummary, state.tokenUsageHourlyError);
       createIcons();
     },
+    renderCredits() {
+      const card = contentArea.querySelector('[data-credits-summary]');
+      if (card) card.outerHTML = renderCreditsMetric(card.getAttribute('data-credits-summary'));
+      const panel = contentArea.querySelector('[data-credits-panel]');
+      if (panel) panel.outerHTML = renderCreditsTrend(state.tokenUsageDailySummary);
+    },
     canReadTitles: () => currentEndpointOrigin === window.location.origin &&
       getEndpointOrigin(endpointUrlInput.value.trim()) === window.location.origin,
   });
@@ -93,8 +99,14 @@ export function installUsageViewer(createClient) {
     const today = state.tokenUsagePeriod === 'today';
     return nativeTrend(daily, error) +
       renderOutputSpeedTrend(today ? state.tokenUsageHourlySummary : daily, today ? state.tokenUsageHourlyError : error) +
-      renderCostTrend(daily, error);
+      renderCostTrend(daily, error) +
+      renderCreditsTrend(daily);
   };
   contentArea.addEventListener('click', handleModelDailyTrendClick);
-  return client;
+  function withCreditsMetric(cards, currencies, fontSize) {
+    const usd = currencies.indexOf('USD');
+    cards.splice(usd < 0 ? cards.length : usd + 1, 0, renderCreditsMetric(fontSize));
+    return cards;
+  }
+  return { ...client, withCreditsMetric };
 }

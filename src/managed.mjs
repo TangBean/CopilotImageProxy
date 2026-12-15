@@ -8,6 +8,7 @@ import http from 'node:http';
 import { loadConfig, validateConfig } from './config.mjs';
 import { classifyCopilotArgs, parseApiHomeOption, resolveBinding, resolveLatestPackage } from './upstream.mjs';
 import { resolveUsageDatabasePath } from './usage-db-path.mjs';
+import { creditDatabasePath, startCreditSampling } from './usage-credits.mjs';
 import { controlRequest, pipePath } from './control.mjs';
 import { VERSION } from './version.mjs';
 import { launchContextDigest } from './launch-context.mjs';
@@ -181,11 +182,13 @@ async function run() {
   });
   config = validateConfig({ ...config, upstream, sqliteDbPath }, { managedUpstream: true });
   const { createProxyServer } = await import('./server.mjs');
-  server = createProxyServer({ config, log, managedUpstream: true });
+  const creditDbPath = creditDatabasePath(spec.projectRoot);
+  server = createProxyServer({ config, log, managedUpstream: true, creditDbPath });
   server.listen(config.port, config.host); await once(server, 'listening');
   server.on('error', () => shutdown(1));
   Object.assign(state, {status:'ready', copilotPid:child.pid, copilotVersion:packageInfo.version, upstream});
   await saveState();
+  startCreditSampling(upstream, aborter.signal, log, creditDbPath);
   log({ event: 'ready', version: VERSION, logLevel: config.logLevel, proxyPort: config.port, upstreamPort: binding.port,
     managerPid, proxyPid: process.pid, copilotVersion: packageInfo.version });
   const code = await exitPromise;

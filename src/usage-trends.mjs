@@ -14,7 +14,7 @@ function modelTrendColor(model) {
 
 function handleModelDailyTrendClick(event) {
   if (!(event.target instanceof Element)) return;
-  for (const key of ['output-speed', 'cost']) {
+  for (const key of Object.keys(modelDailyTrendState)) {
     const selection = modelDailyTrendState[key];
     const all = event.target.closest(`[data-${key}-all]`);
     const total = event.target.closest(`[data-${key}-total]`);
@@ -42,7 +42,6 @@ function renderModelDailyTrend(dailySummary, error, { key, title, valueOf, inclu
     ...(dailySummary?.byModel || []).map((row) => row.model),
     ...rows.flatMap((day) => [...day.keys()]),
   ])].filter((model) => typeof model === 'string').sort();
-  const selection = modelDailyTrendState[key];
   const readValue = (row) => {
     const value = valueOf(row);
     return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -54,7 +53,14 @@ function renderModelDailyTrend(dailySummary, error, { key, title, valueOf, inclu
     id: totalTrendMetric, label: 'Total', color: 'var(--color-fg-lightest)',
     values: days.map((day) => readValue(day.totals)),
   });
-  if (dailySummary && !error) {
+  const empty = !hourly && !models.length && !series.some(({ values }) => values.some(value => value !== null));
+  return renderTrendPanel({ key, title, days, series, range: dailySummary?.range, formatBucket,
+    loading, error, hourly, empty, ready: Boolean(dailySummary) });
+}
+
+function renderTrendPanel({ key, title, days, series, range, formatBucket, loading, error, hourly, empty, ready, notice }) {
+  const selection = modelDailyTrendState[key];
+  if (ready && !error) {
     if (!series.some(({ id }) => id === selection.metric)) selection.metric = null;
     if (!days.some((day) => day.date === selection.day)) selection.day = null;
   }
@@ -71,10 +77,11 @@ function renderModelDailyTrend(dailySummary, error, { key, title, valueOf, inclu
   }).join('');
 
   let body;
-  if (error) body = `<div class="p-4">${renderError(error, hourly ? 'Hourly model trend failed' : 'Daily model trend failed')}</div>`;
-  else if (loading && !dailySummary) {
+  const errorTitle = key === 'credits' ? 'GitHub account unavailable' : hourly ? 'Hourly model trend failed' : 'Daily model trend failed';
+  if (error) body = `<div class="p-4">${renderError(error, errorTitle)}</div>`;
+  else if (loading && !ready) {
     body = '<div class="p-4 min-h-[14rem] text-sm animate-pulse" style="color: var(--color-gray);">Loading...</div>';
-  } else if (!days.length || (!hourly && !models.length && !series.some(({ values }) => values.some((value) => value !== null)))) {
+  } else if (!days.length || empty) {
     body = renderEmptyState(`No ${hourly ? 'hourly' : 'daily'} model data for the selected period.`);
   } else {
     body = renderModelDailyTrendChart(days, series, visible, selection.day, key, formatBucket, loading);
@@ -83,7 +90,8 @@ function renderModelDailyTrend(dailySummary, error, { key, title, valueOf, inclu
     <div class="panel min-w-0">
       <div class="panel-header"><div>
         <p id="${key}-title" class="panel-title">${title}</p>
-        <p class="panel-meta">${escapeHtml(renderTokenUsageRangeText(state.tokenUsagePeriod, dailySummary?.range || null))}</p>
+        <p class="panel-meta">${escapeHtml(renderTokenUsageRangeText(state.tokenUsagePeriod, range || null))}</p>
+        ${notice ? `<p class="panel-meta">${escapeHtml(notice)}</p>` : ''}
       </div></div>
       ${body}
     </div>
@@ -141,19 +149,27 @@ function renderModelDailyTrendChart(days, series, visible, selectedDay, key, for
   }).join('');
   const marker = `<line data-${key}-active-day="${escapeHtml(activeDay.date)}" x1="${x(activeIndex)}" x2="${x(activeIndex)}"
     y1="${padding.top}" y2="${padding.top + plotHeight}" stroke="var(--color-bg-light-4)" stroke-dasharray="4 4" stroke-width="1" />`;
+  function valuesFor(index) {
+    const format = key === 'credits' ? formatCreditValue : formatModelTrendValue;
+    const values = visible.map(line => {
+      const note = line.notes?.[index];
+      return `${line.label}: ${format(line.values[index])}${note ? ' (' + note + ')' : ''}`;
+    });
+    if (key === 'credits' && visible.length === 2) values.push(...days[index].details);
+    return values;
+  }
   const hitWidth = days.length === 1 ? plotWidth : plotWidth / (days.length - 1);
   const hover = days.map((day, index) => {
     const start = Math.max(padding.left, x(index) - hitWidth / 2);
     const end = Math.min(width - padding.right, x(index) + hitWidth / 2);
-    const tooltip = [formatBucket(day), ...visible.map(({ label, values }) =>
-      `${label}: ${formatModelTrendValue(values[index])}`)].join('\n');
+    const tooltip = [formatBucket(day), ...valuesFor(index)].join('\n');
     return `<rect data-${key}-day="${escapeHtml(day.date)}" x="${start}" y="${padding.top}" width="${end - start}" height="${plotHeight}" fill="transparent" style="cursor: pointer;"><title>${escapeHtml(tooltip)}</title></rect>`;
   }).join('');
   const legend = series.map(({ label, color }) => `<span class="inline-flex items-center gap-1.5 text-xs font-medium max-w-full" style="color: var(--color-gray);">
     <span class="h-2 w-2 rounded-full shrink-0" style="background-color: ${color};"></span>
     <span style="overflow-wrap:anywhere;min-width:0">${escapeHtml(label)}</span></span>`).join('');
-  const activeValues = visible.map(({ label, values }) =>
-    `<span style="overflow-wrap:anywhere;min-width:0">${escapeHtml(label)}: ${formatModelTrendValue(values[activeIndex])}</span>`).join('');
+  const activeValues = valuesFor(activeIndex).map(value =>
+    `<span style="overflow-wrap:anywhere;min-width:0">${escapeHtml(value)}</span>`).join('');
   return `<div class="p-4 ${loading ? 'opacity-60' : ''}">
     <svg data-${key}-chart class="w-full h-56" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="${key}-title">
       ${grid}${labels}${marker}${lines}${hover}
@@ -180,8 +196,87 @@ function renderCostTrend(dailySummary, error) {
   });
 }
 
+function formatCreditValue(value) {
+  if (value === null) return '\u2014';
+  return value.toLocaleString('en-US', { maximumFractionDigits: Math.abs(value) < 0.01 ? 7 : 2 });
+}
+
+function creditDay(row) {
+  const usd = value => (value / 100).toLocaleString('en-US', {
+    style: 'currency', currency: 'USD', maximumFractionDigits: Math.abs(value) < 0.01 ? 9 : 4,
+  });
+  const credits = Number.isFinite(row?.credits) ? row.credits : null;
+  const cost = Number.isFinite(row?.cost_nanos) ? row.cost_nanos / 1e7 : null;
+  let coverage = '';
+  if (row?.discontinuity) coverage = 'counter changed';
+  else if (credits === null) coverage = row?.from ? 'first sample ' + row.from : 'no samples';
+  else if (row.partial) coverage = 'partial ' + row.from + '\u2013' + row.to;
+  if (row?.reset_gap) coverage += ', reset gap excluded';
+  const priced = cost !== null && credits !== null;
+  const gap = priced ? Math.round((cost - credits) * 1e7) / 1e7 : null;
+  const details = [];
+  if (priced) {
+    details.push('Gap (USD \u00d7 100 \u2212 GitHub): ' + (gap > 0 ? '+' : '') + formatCreditValue(gap));
+    if (row.cancelled_nanos > 0) details.push('Cancelled (included): ' + formatCreditValue(row.cancelled_nanos / 1e7));
+  }
+  return {
+    credits, cost, details,
+    accountNote: [coverage, credits === null ? '' : usd(credits)].filter(Boolean).join(', '),
+    costNote: cost === null ? '' : usd(cost) +
+      (credits === null ? ', full day' : row.partial ? ', same interval' : ''),
+  };
+}
+
+function periodCreditRows(daily) {
+  const byDate = new Map((state.tokenUsageCredits?.days || []).map(day => [day.date, day]));
+  const dates = new Set((daily?.days || []).map(day => day.date));
+  for (const date of byDate.keys()) dates.add(date);
+  return [...dates].sort().map(date => byDate.get(date) ?? { date, credits: null });
+}
+
+function renderCreditsMetric(fontSize) {
+  const rows = periodCreditRows(state.tokenUsageDailySummary);
+  const measured = rows.filter(row => Number.isFinite(row.credits));
+  const total = measured.length ? measured.reduce((sum, row) => sum + row.credits, 0) : null;
+  let note = 'Current period';
+  if (state.tokenUsageCreditsError) note = 'Unavailable';
+  else if (state.isTokenUsageCreditsLoading) note = 'Updating...';
+  else if (!measured.length && rows.some(row => row.discontinuity)) note = 'Counter changed';
+  else if (!measured.length) note = rows.some(row => row.from) ? 'Collecting samples' : 'No samples';
+  else if (rows.length === 1 && measured[0].partial) {
+    note = 'Partial \u00b7 ' + measured[0].from + '\u2013' + measured[0].to;
+  } else if (measured.length < rows.length || measured.some(row => row.partial)) {
+    note = 'Partial \u00b7 ' + measured.length + '/' + rows.length + ' days';
+  }
+  return `<div class="metric-card" data-credits-summary="${escapeHtml(fontSize)}">
+    <div class="metric-label">
+      <span class="metric-dot" style="background-color: var(--color-green-accent);"></span>
+      <span>Credits</span>
+    </div>
+    <div class="metric-value" style="${fontSize ? 'font-size: ' + escapeHtml(fontSize) : ''}">${formatCreditValue(total)}</div>
+    <div class="metric-note">${escapeHtml(note)}</div>
+  </div>`;
+}
+
+function renderCreditsTrend(daily) {
+  const history = state.tokenUsageCredits;
+  const days = periodCreditRows(daily).map(row => ({ date: row.date, ...creditDay(row) }));
+  const series = [
+    { id: 'account', label: 'GitHub account', color: 'var(--color-green-accent)',
+      values: days.map(day => day.credits), notes: days.map(day => day.accountNote) },
+    { id: 'usd', label: 'Copilot USD \u00d7 100', color: 'var(--color-blue-accent)',
+      values: days.map(day => day.cost), notes: days.map(day => day.costNote) },
+  ];
+  const loading = state.isTokenUsageLoading || state.isTokenUsageCreditsLoading;
+  const notice = state.isTokenUsageCreditsLoading ? 'Updating GitHub account...' : history?.cost_error;
+  return renderTrendPanel({ key: 'credits', title: 'Copilot Credits per Day', series, days,
+    range: daily?.range || state.tokenUsageSummary?.range, formatBucket: day => formatChartDate(day.date),
+    loading, ready: Boolean(history), error: state.tokenUsageCreditsError, notice });
+}
+
 export const usageTrendScript = `const totalTrendMetric = Symbol('total');
 const modelDailyTrendState = {
-  'output-speed': { metric: null, day: null }, cost: { metric: null, day: null },
+  'output-speed': { metric: null, day: null }, cost: { metric: null, day: null }, credits: { metric: null, day: null },
 };\n` + [formatModelTrendValue, modelTrendColor, handleModelDailyTrendClick, renderModelDailyTrend,
-  renderModelDailyTrendChart, renderOutputSpeedTrend, renderCostTrend].map(String).join('\n');
+  renderTrendPanel, renderModelDailyTrendChart, renderOutputSpeedTrend, renderCostTrend,
+  formatCreditValue, creditDay, periodCreditRows, renderCreditsMetric, renderCreditsTrend].map(String).join('\n');

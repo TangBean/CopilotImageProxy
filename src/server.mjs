@@ -62,9 +62,9 @@ async function decodeBody(raw, encoding, limit) {
   }
 }
 
-export function createProxyServer({ config: overrides = {}, log = () => {}, managedUpstream = false, useWorker = true } = {}) {
+export function createProxyServer({ config: overrides = {}, log = () => {}, managedUpstream = false, useWorker = true, creditDbPath } = {}) {
   const config = validateConfig(overrides, { managedUpstream });
-  const prepareUsageRequest = createUsageRouter(config);
+  const prepareUsageRequest = createUsageRouter(config, creditDbPath);
   const upstreamBase = new URL(config.upstream);
   const transformer = createBodyTransformer({ config, useWorker });
   const agents = { 'http:': new http.Agent({ keepAlive: true }), 'https:': new https.Agent({ keepAlive: true }) };

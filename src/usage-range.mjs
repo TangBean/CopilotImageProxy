@@ -185,7 +185,7 @@ function createUsageWorker() {
   return slot;
 }
 
-function queryUsage(sqliteDbPath, query, signal, openDatabase) {
+export function queryUsage(sqliteDbPath, query, signal, openDatabase) {
   if (openDatabase) return executeUsageQuery(sqliteDbPath, query, openDatabase);
   const task = queryQueue.then(() => {
     signal?.throwIfAborted();

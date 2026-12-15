@@ -54,8 +54,15 @@ async function dashboardPage(path, source = html, initialDaily = null, initialHo
     set(html) { markup = html; fullRenders++; },
   });
   content.querySelector = selector => {
-    assert.equal(selector, '[data-output-speed-panel]');
-    const panel = outputSpeedPanel(markup);
+    if (selector === '[data-credits-summary]') {
+      const card = creditsCard(markup);
+      return card ? {
+        getAttribute: () => card.match(/data-credits-summary="([^"]*)"/)[1],
+        set outerHTML(html) { markup = markup.replace(card, () => html); },
+      } : null;
+    }
+    assert.ok(['[data-output-speed-panel]', '[data-credits-panel]'].includes(selector));
+    const panel = selector === '[data-credits-panel]' ? creditsPanel(markup) : outputSpeedPanel(markup);
     return panel ? { set outerHTML(html) { markup = markup.replace(panel, () => html); } } : null;
   };
 
@@ -126,9 +133,17 @@ async function dashboardPage(path, source = html, initialDaily = null, initialHo
       requestHeaders.push(init?.headers || {});
       if (options.nativeGate && tokenUsagePaths.includes(url.pathname)) await options.nativeGate;
       if (url.searchParams.get('page') === '2' && options.pageGate) await options.pageGate;
-      assert.ok(['/usage', '/models', ...tokenUsagePaths, '/token-usage/hourly'].some((path) => url.pathname.endsWith(path)), url.href);
+      assert.ok(['/usage', '/models', ...tokenUsagePaths, '/token-usage/hourly', '/token-usage/credits']
+        .some((path) => url.pathname.endsWith(path)), url.href);
       const headers = new Headers();
       if (options.isolated && !url.pathname.endsWith('/hourly')) headers.set('x-api-key-usage-isolated', 'true');
+      if (options.failAggregates && ['/token-usage', '/token-usage/daily'].includes(url.pathname)) {
+        throw new Error('Aggregate unavailable');
+      }
+      if (url.pathname.endsWith('/token-usage/credits')) {
+        const payload = await options.fetchCredits?.(url, init.headers) ?? { days: [] };
+        return { ok: true, headers, json: async () => payload };
+      }
       if (url.pathname.endsWith('/token-usage/hourly')) {
         const payload = structuredClone(hourly);
         const failure = hourlyFailure;
@@ -596,6 +611,131 @@ function costPanel(rendered) {
   return rendered.match(/<section\b[^>]*data-cost-panel[^>]*>[\s\S]*?<\/section>/)?.[0] ?? '';
 }
 
+function creditsPanel(rendered) {
+  return rendered.match(/<section\b[^>]*data-credits-panel[^>]*>[\s\S]*?<\/section>/)?.[0] ?? '';
+}
+
+function creditsCard(rendered) {
+  return rendered.match(/<div class="metric-card" data-credits-summary=[\s\S]*?class="metric-note">[^<]*<\/div>\s*<\/div>/)?.[0] ?? '';
+}
+
+test('every period has one Credits card after USD with measured account totals and explicit coverage', async () => {
+  const summary = structuredClone(dailyFixture);
+  summary.totals.costs = ['CNY', 'USD', 'EUR'].map(currency => ({ currency, amount: 10 }));
+  const history = { days: [
+    { date: '2026-11-01', credits: 1234.25, cost_nanos: 99e9 },
+    { date: '2026-11-02', credits: 0 },
+    { date: '2026-11-03', credits: 1.25 },
+  ] };
+  const daily = { ...summary, days: history.days.map(({ date }) => ({ date })) };
+  const view = await dashboardPage('?period=-34d&endpoint=/usage', html, daily, undefined, {
+    summary, fetchCredits: () => structuredClone(history),
+  });
+  for (const period of ['this_week', 'last_7_days', 'this_month', 'last_30_days', 'lifetime', 'today', '-34day']) {
+    const singleDay = period === 'today' || period === '-34day';
+    if (singleDay) {
+      history.days = [{ date: '2026-11-03', credits: 0, partial: true, from: '11:52', to: '13:30' }];
+      view.setDaily({ ...daily, days: daily.days.slice(-1) });
+    }
+    await view.selectPeriod(period);
+    const card = creditsCard(view.rendered);
+    assert.equal((view.rendered.match(/data-credits-summary=/g) || []).length, 1, period);
+    assert.ok(view.rendered.indexOf('>Cost (USD)<') < view.rendered.indexOf(card));
+    assert.ok(view.rendered.indexOf(card) < view.rendered.indexOf('>Cost (EUR)<'));
+    assert.match(card, /<span>Credits<\/span>/);
+    assert.match(card, singleDay ? />0<\/div>/ : />1,235\.5<\/div>/);
+    assert.match(card, singleDay ? /Partial · 11:52–13:30/ : /Current period/);
+    assert.equal(view.requests.filter(url => url.pathname.endsWith('/credits') &&
+      url.searchParams.get('period') === period).length, period === '-34day' ? 2 : 1);
+  }
+});
+
+test('Lifetime credits render after the fallback Cost card when both native aggregates fail', async () => {
+  const view = await dashboardPage('?period=lifetime&endpoint=/usage', html, null, undefined, {
+    failAggregates: true,
+    fetchCredits: () => ({ days: [{ date: '2026-11-01', credits: null }, { date: '2026-11-02', credits: 2966 }] }),
+  });
+  assert.ok(view.state.tokenUsageSummaryError && view.state.tokenUsageDailyError);
+  const card = creditsCard(view.rendered);
+  assert.ok(view.rendered.includes('>Cost<') && view.rendered.indexOf('>Cost<') < view.rendered.indexOf(card));
+  assert.match(card, />2,966<\/div>[\s\S]*Partial · 1\/2 days/);
+  assert.equal(tooltips(creditsPanel(view.rendered)).length, 2);
+});
+
+test('daily credits compare time-matched USD with the account, including Today and single days', async () => {
+  const daily = { ...dailyFixture, days: [
+    { date: '2026-11-01', totals: { total_nano_aiu: 42e9, costs: [{ currency: 'USD', amount: 999 }] } },
+    { date: '2026-11-02', totals: { total_nano_aiu: null } },
+    { date: '2026-11-03', totals: { total_nano_aiu: 0 } },
+  ] };
+  const history = { days: [
+    { date: '2026-11-01', credits: null, cost_nanos: 42e7 },
+    { date: '2026-11-02', credits: 0, cost_nanos: null },
+    { date: '2026-11-03', credits: 7.5, partial: true, from: '09:23', to: '18:00',
+      cost_nanos: 15e7, cancelled_nanos: 1e7 },
+  ] };
+  const view = await dashboardPage('?period=-1d&endpoint=/usage', html, daily, undefined, {
+    fetchCredits: () => history,
+  });
+  await view.selectPeriod('last_7_days');
+  const card = creditsCard(view.rendered);
+  assert.match(card, />7\.5<\/div>/);
+  assert.match(card, /Partial · 2\/3 days/);
+  assert.ok(view.rendered.indexOf('data-credits-panel') > view.rendered.indexOf('data-cost-panel'));
+  assert.ok(view.rendered.indexOf('data-credits-panel') < view.rendered.indexOf('Model Breakdown'));
+  assert.deepEqual(tooltips(creditsPanel(view.rendered)), [
+    '11/01\nGitHub account: — (no samples)\nCopilot USD × 100: 42 ($0.42, full day)',
+    '11/02\nGitHub account: 0 ($0.00)\nCopilot USD × 100: —',
+    '11/03\nGitHub account: 7.5 (partial 09:23–18:00, $0.075)\nCopilot USD × 100: 15 ($0.15, same interval)\nGap (USD × 100 − GitHub): +7.5\nCancelled (included): 1',
+  ]);
+  const cost = costPanel(view.rendered);
+  const count = view.requests.length;
+  view.clickModelMetric('account', 'credits');
+  view.clickNewChartDay('2026-11-02', 'credits');
+  assert.equal(creditsCard(view.rendered), card);
+  assert.match(creditsPanel(view.rendered), /data-credits-values[\s\S]*11\/02[\s\S]*GitHub account: 0/);
+  assert.doesNotMatch(tooltips(creditsPanel(view.rendered)).join(), /Copilot USD|Gap/);
+  assert.equal(costPanel(view.rendered), cost);
+  assert.equal(view.requests.length, count);
+  view.setDaily({ ...daily, days: daily.days.slice(-1) });
+  history.days = history.days.slice(-1);
+  for (const period of ['today', '-1day']) {
+    await view.selectPeriod(period);
+    const request = view.requests.findLast(url => url.pathname.endsWith('/credits'));
+    assert.equal(request.searchParams.get('period'), period);
+    assert.deepEqual(tooltips(creditsPanel(view.rendered)), ['11/03\nGitHub account: 7.5 (partial 09:23–18:00, $0.075)']);
+    assert.match(creditsPanel(view.rendered), /<circle cx="381"/);
+  }
+});
+
+test('account reads are independent of native loading, scoped to the connection and discarded after isolation', async () => {
+  let release;
+  const options = { fetchCredits: () => new Promise(resolve => { release = resolve; }) };
+  const view = await dashboardPage('?period=today&endpoint=/usage', html, dailyFixture, undefined, options);
+  assert.match(creditsCard(view.rendered), />—<\/div>[\s\S]*Updating/);
+  assert.match(creditsPanel(view.rendered), /Updating GitHub account/);
+  assert.match(view.rendered, /Model Breakdown/);
+  view.setCredential('Bearer new-user');
+  options.isolated = true;
+  await view.submit();
+  release({ days: [{ date: dailyFixture.days[0].date, credits: 123456 }] });
+  await new Promise(setImmediate);
+  assert.equal(view.state.tokenUsageCredits, null);
+  assert.match(creditsCard(view.rendered), />—<\/div>[\s\S]*Unavailable/);
+  assert.doesNotMatch(creditsPanel(view.rendered), /123456/);
+  assert.match(creditsPanel(view.rendered), /isolated API keys/);
+  assert.equal(view.requests.filter(url => url.pathname.endsWith('/credits')).length, 1);
+  options.isolated = false;
+  options.fetchCredits = () => { throw new Error('<quota error>'); };
+  await view.submit();
+  assert.match(creditsPanel(view.rendered), /&lt;quota error&gt;/);
+  assert.match(creditsCard(view.rendered), />—<\/div>[\s\S]*Unavailable/);
+  assert.doesNotMatch(creditsPanel(view.rendered), /<quota error>/);
+  assert.equal(view.state.tokenUsageDailyError, null);
+  const creditIndex = view.requests.findLastIndex(url => url.pathname.endsWith('/credits'));
+  assert.equal(view.requestHeaders[creditIndex].authorization, 'Bearer new-user');
+});
+
 function assertTrendPanelOrder(rendered) {
   assert.equal((rendered.match(/data-output-speed-panel/g) || []).length, 1);
   assert.equal((rendered.match(/data-output-speed-chart/g) || []).length, 1);
@@ -622,6 +762,7 @@ test('real dashboard render flow places independent speed and cost panels after 
   for (const period of ['this_week', 'last_7_days', 'this_month', 'last_30_days', 'lifetime', '-1d', '-34day']) {
     const view = await dashboardPage(`?period=${period}&endpoint=%2Fusage`, html, dailyFixture);
     assertTrendPanelOrder(view.rendered);
+    assert.match(creditsCard(view.rendered), />—<\/div>[\s\S]*No samples/);
     const panel = outputSpeedPanel(view.rendered);
     assert.match(panel, /data-output-speed-model="model-alpha"/);
     assert.match(panel, /data-output-speed-model="model-beta"/);
