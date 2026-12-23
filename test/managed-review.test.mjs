@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile, copyFile, cp, access } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, readFile, writeFile, copyFile, cp, access } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -47,13 +47,26 @@ test('background start reports the launcher exit when service.json disappears be
   await copyFile(join(projectRoot, 'scripts', 'start.ps1'), join(cwd, 'scripts', 'start.ps1'));
   await cp(join(projectRoot, 'src'), join(cwd, 'src'), { recursive: true });
   await writeFile(join(cwd, 'config.json'), '{}');
-  await writeFile(join(cwd, 'src', 'index.mjs'), 'setTimeout(() => process.exit(37), 500);');
+  await writeFile(join(cwd, 'src', 'index.mjs'), `
+    import { existsSync } from 'node:fs';
+    import { setTimeout as delay } from 'node:timers/promises';
+    const deadline = Date.now() + 5000;
+    while (!existsSync('.run/polled')) {
+      if (Date.now() >= deadline) process.exit(2);
+      await delay(20);
+    }
+    process.exitCode = 37;
+  `);
 
   // A positive existence check can be stale by the time the launcher reads the file.
   const command = String.raw`
     function Test-Path {
       if ($args -like '*service.json' -and $null -ne $startedProcess) { return $true }
       Microsoft.PowerShell.Management\Test-Path @args
+    }
+    function Start-Sleep {
+      Set-Content -LiteralPath .\.run\polled -Value 'done'
+      Microsoft.PowerShell.Utility\Start-Sleep @args
     }
     & .\scripts\start.ps1
   `;
@@ -79,6 +92,77 @@ async function until(check, description) {
   throw new Error(`Timed out: ${description}`);
 }
 
+async function withManagedProxy(f, { env = f.env, extraArgs = [], entry = join(projectRoot, 'src', 'managed.mjs') }, check) {
+  const listeners = [net.createServer(), net.createServer()];
+  let proxyPort, upstreamPort;
+  try {
+    await Promise.all(listeners.map(s => once(s.listen(0, '127.0.0.1'), 'listening')));
+    [proxyPort, upstreamPort] = listeners.map(s => s.address().port);
+  } finally {
+    await Promise.all(listeners.filter(s => s.listening).map(s => new Promise(resolve => s.close(resolve))));
+  }
+  const configPath = join(f.cwd, 'config.json');
+  await writeFile(configPath, JSON.stringify({ port: proxyPort, usageTimezone: 'Z' }));
+  const managerPath = buildSupervisor();
+  const spec = { argv: ['start', '--host', '127.0.0.1', ...extraArgs, '--port', String(upstreamPort)],
+    cwd: f.cwd, projectRoot: f.cwd, configPath, explicitConfig: true, managerPath, launcherPid: process.pid, runId: randomUUID() };
+  const jobEnv = { ...env, CIP_JOB_PIPE: `cip-managed-${randomUUID()}`, CIP_JOB_TOKEN: randomUUID(), CIP_RUN_SPEC: JSON.stringify(spec) };
+  const manager = spawn(managerPath, ['--parent-pid', String(process.pid), '--node', process.execPath, '--entry', entry], {
+    cwd: f.cwd, env: jobEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let diagnostics = '';
+  manager.stderr.on('data', chunk => { diagnostics += chunk; });
+  const exited = once(manager, 'exit');
+  try {
+    await until(() => {
+      if (manager.exitCode !== null) throw new Error(`Fixture startup failed: ${diagnostics}`);
+      return diagnostics.includes('"event":"ready"');
+    }, 'managed proxy fixture is ready');
+    await check(proxyPort);
+  } finally {
+    if (manager.exitCode === null && manager.signalCode === null) manager.kill('SIGKILL');
+    await exited;
+  }
+}
+
+test('managed startup publishes ready after a reader releases the starting state', {
+  skip: process.platform !== 'win32', timeout: 15000,
+}, async t => {
+  const f = await createUpstreamPackageFixture(t);
+  await writeFile(f.binPath, `
+    const http = require('node:http');
+    http.createServer((req, res) => res.end()).listen(Number(process.argv.at(-1)), '127.0.0.1');
+  `);
+  const entry = join(f.cwd, 'hold-state.mjs');
+  await writeFile(entry, `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const rename = fs.renameSync;
+    let held = false;
+    fs.renameSync = (from, to) => {
+      if (held || !to.endsWith('service.json') || !fs.existsSync(to)) return rename(from, to);
+      held = true;
+      const reader = fs.openSync(to, 'r');
+      try {
+        rename(from, to);
+      } catch (error) {
+        fs.writeFileSync('rename-error', error.code);
+        throw error;
+      } finally {
+        fs.closeSync(reader);
+      }
+    };
+    syncBuiltinESMExports();
+    await import(${JSON.stringify(new URL('../src/managed.mjs', import.meta.url).href)});
+  `);
+  await withManagedProxy(f, { entry }, async () => {
+    assert.equal(await readFile(join(f.cwd, 'rename-error'), 'utf8'), 'EPERM');
+    const state = JSON.parse(await readFile(join(f.cwd, '.run', 'service.json'), 'utf8'));
+    assert.equal(state.status, 'ready');
+    assert.equal(state.launcherPid, process.pid);
+  });
+});
+
 test('managed usage HTTP requests read the database in the child CLI home', {
   skip: process.platform !== 'win32', timeout: 20000,
 }, async t => {
@@ -94,16 +178,6 @@ test('managed usage HTTP requests read the database in the child CLI home', {
     return dirname(db.path);
   }
   const [inheritedHome, cliHome] = await Promise.all([home('inherited-model'), home('cli-model')]);
-  const listeners = [net.createServer(), net.createServer()];
-  let proxyPort, upstreamPort;
-  try {
-    await Promise.all(listeners.map(s => once(s.listen(0, '127.0.0.1'), 'listening')));
-    [proxyPort, upstreamPort] = listeners.map(s => s.address().port);
-  } finally {
-    await Promise.all(listeners.filter(s => s.listening).map(s => new Promise(resolve => s.close(resolve))));
-  }
-  const configPath = join(f.cwd, 'config.json');
-  await writeFile(configPath, JSON.stringify({ port: proxyPort, usageTimezone: 'Z' }));
   await writeFile(f.binPath, `
     const http = require('node:http');
     const range = { start_ms: ${midnight}, end_ms: ${midnight + day} };
@@ -117,25 +191,12 @@ test('managed usage HTTP requests read the database in the child CLI home', {
       }
     }).listen(Number(process.argv.at(-1)), '127.0.0.1');
   `);
-  const managerPath = buildSupervisor();
-  const spec = { argv: ['start', '--host', '127.0.0.1', '--api-home', relative(f.cwd, cliHome), '--port', String(upstreamPort)],
-    cwd: f.cwd, projectRoot: f.cwd, configPath, explicitConfig: true, managerPath, launcherPid: process.pid, runId: randomUUID() };
-  const env = { ...f.env, USERPROFILE: f.root, HOME: f.root, COPILOT_API_HOME: inheritedHome,
-    CIP_JOB_PIPE: `cip-usage-${randomUUID()}`, CIP_JOB_TOKEN: randomUUID(), CIP_RUN_SPEC: JSON.stringify(spec) };
+  const env = { ...f.env, USERPROFILE: f.root, HOME: f.root, COPILOT_API_HOME: inheritedHome };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase() === 'COPILOT_API_SQLITE_DB_PATH') delete env[key];
   }
-  const manager = spawn(managerPath, ['--parent-pid', String(process.pid), '--node', process.execPath, '--entry', join(projectRoot, 'src', 'managed.mjs')], {
-    cwd: f.cwd, env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  let diagnostics = '';
-  manager.stderr.on('data', chunk => { diagnostics += chunk; });
-  const exited = once(manager, 'exit');
-  try {
-    await until(() => {
-      if (manager.exitCode !== null) throw new Error(`Fixture startup failed: ${diagnostics}`);
-      return diagnostics.includes('"event":"ready"');
-    }, 'managed usage fixture is ready');
+  const extraArgs = ['--api-home', relative(f.cwd, cliHome)];
+  await withManagedProxy(f, { env, extraArgs }, async proxyPort => {
     const read = async route => {
       const response = await fetch(`http://127.0.0.1:${proxyPort}${route}`);
       assert.equal(response.status, 200);
@@ -144,10 +205,7 @@ test('managed usage HTTP requests read the database in the child CLI home', {
     const [daily, hourly] = await Promise.all([read('/token-usage?period=-1d'), read('/token-usage/hourly?period=today')]);
     assert.deepEqual(daily.byModel.map(row => row.model), ['cli-model']);
     assert.deepEqual(hourly.hours[0].byModel, [{ model: 'cli-model', output_tokens_per_second: 20 }]);
-  } finally {
-    if (manager.exitCode === null && manager.signalCode === null) manager.kill('SIGKILL');
-    await exited;
-  }
+  });
 });
 
 test('stop script safely reclaims its verified JobHost when control authentication fails', {

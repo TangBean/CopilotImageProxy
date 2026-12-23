@@ -1,8 +1,10 @@
-import { readFile, writeFile, mkdir, rename, unlink, open, lstat } from 'node:fs/promises';
+import { renameSync } from 'node:fs';
+import { readFile, writeFile, mkdir, unlink, open, lstat } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import net from 'node:net';
 import http from 'node:http';
 import { loadConfig, validateConfig } from './config.mjs';
@@ -24,11 +26,13 @@ if (!spec || !jobPipe || !token || !Number.isInteger(managerPid) || managerPid <
 let log = createLogger();
 const mode = classifyCopilotArgs(spec.argv);
 let server, appControl, child, lockHandle, statePath, lockPath, state;
+let stateWrite;
 let stopping = false;
 const aborter = new AbortController();
 const appPipe = jobPipe + '-app';
 
 async function releaseState() {
+  if (stateWrite) await stateWrite.catch(() => {});
   if (statePath) {
     try { const current = JSON.parse(await readFile(statePath, 'utf8')); if (current.runId === spec.runId) await unlink(statePath); } catch {}
   }
@@ -127,10 +131,31 @@ async function startControl() {
   await once(appControl, 'listening');
 }
 
+async function publishState(temporary) {
+  const { signal } = aborter;
+  await writeFile(temporary, JSON.stringify(state, null, 2) + '\n', { signal });
+  for (let attempt = 1; ; attempt++) {
+    // Keep the cancellation check and publication in the same turn.
+    signal.throwIfAborted();
+    try {
+      renameSync(temporary, statePath);
+      return;
+    } catch (error) {
+      // Windows can reject replacement while start.ps1 reads the previous state.
+      if (error.code !== 'EPERM' || attempt === 5) throw error;
+      await delay(25, undefined, { signal });
+    }
+  }
+}
+
 async function saveState() {
   const temporary = statePath + '.' + spec.runId + '.tmp';
-  await writeFile(temporary, JSON.stringify(state, null, 2) + '\n');
-  await rename(temporary, statePath);
+  stateWrite = publishState(temporary).catch(async error => {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  });
+  await stateWrite;
+  aborter.signal.throwIfAborted();
 }
 
 async function run() {
@@ -173,9 +198,10 @@ async function run() {
   });
   exitPromise.catch(() => {});
   if (!mode.managed) { process.exitCode = await exitPromise; return; }
-  const upstream = await Promise.race([waitForUpstream(binding, config), exitPromise.then((code) => {
+  const startupExit = exitPromise.then((code) => {
     throw new Error(`copilot-api exited before startup completed (code ${code}).`);
-  })]);
+  });
+  const upstream = await Promise.race([waitForUpstream(binding, config), startupExit]);
   const sqliteDbPath = resolveUsageDatabasePath({
     sqliteDbPath: config.sqliteDbPath, apiHome: parseApiHomeOption(spec.argv), cwd: spec.cwd,
   });
@@ -185,7 +211,7 @@ async function run() {
   server.listen(config.port, config.host); await once(server, 'listening');
   server.on('error', () => shutdown(1));
   Object.assign(state, {status:'ready', copilotPid:child.pid, copilotVersion:packageInfo.version, upstream});
-  await saveState();
+  await Promise.race([saveState(), startupExit]);
   log({ event: 'ready', version: VERSION, logLevel: config.logLevel, proxyPort: config.port, upstreamPort: binding.port,
     managerPid, proxyPid: process.pid, copilotVersion: packageInfo.version });
   const code = await exitPromise;
