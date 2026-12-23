@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile, copyFile, access } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile, copyFile, cp, access } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,32 @@ test('background start resolves an absolute config before validation from a diff
   assert.notEqual(result.status, 0);
   assert.doesNotMatch(result.stderr, /Missing proxy config:/);
   assert.match(result.stderr, /port must be an integer between 1 and 65535/);
+});
+
+test('background start reports the launcher exit when service.json disappears before a poll reads it', {
+  skip: process.platform !== 'win32', timeout: 15000,
+}, async t => {
+  const { cwd, env } = await createUpstreamPackageFixture(t);
+  await mkdir(join(cwd, 'scripts'));
+  await copyFile(join(projectRoot, 'scripts', 'start.ps1'), join(cwd, 'scripts', 'start.ps1'));
+  await cp(join(projectRoot, 'src'), join(cwd, 'src'), { recursive: true });
+  await writeFile(join(cwd, 'config.json'), '{}');
+  await writeFile(join(cwd, 'src', 'index.mjs'), 'setTimeout(() => process.exit(37), 500);');
+
+  // A positive existence check can be stale by the time the launcher reads the file.
+  const command = String.raw`
+    function Test-Path {
+      if ($args -like '*service.json' -and $null -ne $startedProcess) { return $true }
+      Microsoft.PowerShell.Management\Test-Path @args
+    }
+    & .\scripts\start.ps1
+  `;
+  const result = spawnSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+    cwd, env, encoding: 'utf8', windowsHide: true, timeout: 10000,
+  });
+  assert.ifError(result.error);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Launcher exited with code 37/);
 });
 
 function alive(pid) {

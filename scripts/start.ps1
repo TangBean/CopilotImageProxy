@@ -18,6 +18,18 @@ function Quote-NativeArgument([string]$Value) {
     return '"' + ($Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
 }
 
+function Read-ServiceStateJson {
+    # The manager replaces this file on readiness and removes it before the launcher exits.
+    try {
+        $file = [IO.File]::Open($statePath, 'Open', 'Read', 'Read, Delete')
+    } catch [IO.FileNotFoundException] {
+        return $null
+    }
+    $reader = [IO.StreamReader]::new($file)
+    try { return $reader.ReadToEnd() }
+    finally { $reader.Dispose() }
+}
+
 try {
     if ([string]::IsNullOrWhiteSpace($Config)) { $configPath = Join-Path $projectRoot 'config.json' }
     elseif ([IO.Path]::IsPathRooted($Config)) { $configPath = [IO.Path]::GetFullPath($Config) }
@@ -42,8 +54,9 @@ console.log(JSON.stringify({host:config.host,port:config.port,timeout:config.ups
     $null = New-Item -ItemType Directory -Path $runDirectory -Force
     if ((Get-Item -LiteralPath $runDirectory).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing redirected .run directory.' }
     $lockHandle = [IO.File]::Open((Join-Path $runDirectory 'lifecycle.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    if (Test-Path -LiteralPath $statePath) {
-        $previous = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    $stateJson = Read-ServiceStateJson
+    if ($null -ne $stateJson) {
+        $previous = $stateJson | ConvertFrom-Json
         if (-not ($previous.PSObject.Properties.Name -contains 'managerPid')) { throw 'An old proxy instance is recorded. Stop v1 before starting the managed version.' }
         $existing = Get-Process -Id ([int]$previous.managerPid) -ErrorAction SilentlyContinue
         if ($null -ne $existing) {
@@ -57,7 +70,7 @@ console.log(JSON.stringify({host:config.host,port:config.port,timeout:config.ups
                 return
             } finally { $existing.Dispose() }
         }
-        Remove-Item -LiteralPath $statePath
+        [IO.File]::Delete($statePath)
     }
     $nativeArgs = @($entryPath, '--config', $configPath, '--') + @($CopilotArgs)
     $argumentString = ($nativeArgs | ForEach-Object { Quote-NativeArgument $_ }) -join ' '
@@ -67,8 +80,9 @@ console.log(JSON.stringify({host:config.host,port:config.port,timeout:config.ups
     while ([DateTime]::UtcNow -lt $deadline) {
         $startedProcess.Refresh()
         if ($startedProcess.HasExited) { throw "Launcher exited with code $($startedProcess.ExitCode). Inspect .run\stderr.log." }
-        if (Test-Path -LiteralPath $statePath) {
-            $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+        $stateJson = Read-ServiceStateJson
+        if ($null -ne $stateJson) {
+            $state = $stateJson | ConvertFrom-Json
             if ($state.launcherPid -eq $startedProcess.Id) {
                 # Once the managed startup state exists, stop.ps1 can cancel npm
                 # resolution or server initialization instead of waiting for readiness.
