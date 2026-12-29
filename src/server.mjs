@@ -144,7 +144,8 @@ export function createProxyServer({ config: overrides = {}, log = () => {}, mana
       if (dashboard) {
         metrics.route = route;
         if (dashboard.reply) {
-          sendReply(dashboard.reply);
+          const reply = await dashboard.reply;
+          if (!signal.aborted) sendReply(reply);
           return;
         }
       }

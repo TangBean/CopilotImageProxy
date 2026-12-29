@@ -424,6 +424,43 @@ test('missing database does not create a file and returns a recoverable 501', as
   assert.equal((await read('/token-usage', query())).totals.request_count, 0);
 });
 
+test('relative events use the read-only user label and reserve upstream credentials for admin', async t => {
+  const { path } = await createUsageDb(t, [
+    { created_at_ms: start, source: 'copilot', user_id: 'local-user', upstream_credential: 'private' },
+    { created_at_ms: start + 1, source: 'provider', user_id: 'provider-user' },
+  ]);
+  const read = createUsageRangeReader({ sqliteDbPath: path }, { now: () => now });
+  const usage = await read('/token-usage/events', query());
+  assert.deepEqual(usage.items.map(row => row.user_id), ['provider-user', 'GitHub']);
+  assert.ok(usage.items.every(row => !Object.hasOwn(row, 'upstream_credential')));
+  const admin = await read('/admin/token-usage/events', query());
+  assert.equal(admin.items[1].user_id, 'local-user');
+  assert.equal(admin.items[1].upstream_credential, 'private');
+});
+
+test('older usage rows without optional Console columns remain readable without schema changes', async t => {
+  const { db, path } = await createUsageDb(t, [{
+    created_at_ms: start, output_tokens: 12, first_token_ms: 100, duration_ms: 1100,
+    request_id: 'earlier', request_outcome: 'completed',
+  }]);
+  for (const name of ['api_key_id', 'api_key_name', 'root_session_id', 'upstream_credential', 'safeguard_duration_ms']) {
+    db.exec(`ALTER TABLE token_usage_events DROP COLUMN ${name}`);
+  }
+  const before = await readFile(path);
+  const read = createUsageRangeReader({ sqliteDbPath: path }, { now: () => now });
+  const event = (await read('/token-usage/events', query())).items[0];
+  assert.equal(event.safeguard_duration_ms, null);
+  assert.equal(event.output_tokens_per_second, 12);
+  assert.equal('upstream_credential' in event, false);
+  const admin = await read('/admin/token-usage', query());
+  assert.deepEqual(admin.upstreamCredentials, []);
+  assert.equal(admin.byModel[0].output_tokens_per_second, 12);
+  assert.equal((await read('/admin/token-usage', query({ api_key_id: 'other' }))).byModel.length, 0);
+  const hours = await createUsageHourlyReader({ sqliteDbPath: path })({ start_ms: start, end_ms: end });
+  assert.equal(hours.hours[0].byModel[0].output_tokens_per_second, 12);
+  assert.deepEqual(await readFile(path), before);
+});
+
 test('incompatible schema returns 501, closes the reader and leaves the database unchanged', async (t) => {
   const { path, db } = await createUsageDb(t);
   db.exec('ALTER TABLE token_usage_events DROP COLUMN duration_ms');

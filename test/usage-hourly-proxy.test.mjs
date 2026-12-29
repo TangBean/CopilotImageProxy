@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { once } from 'node:events';
 import { access } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { createProxyServer } from '../src/server.mjs';
 import { createLogger } from '../src/logging.mjs';
 import { createUsageDb } from './helpers/usage-db.mjs';
+import { listen } from './helpers/usage-http.mjs';
 
 const start = Date.parse('2026-11-09T05:00:00Z');
 const range = { start_ms: start, end_ms: start + 4500000 };
@@ -19,25 +19,61 @@ async function serve(t, config = {}, respond = (_req, res) => {
   res.end(JSON.stringify(todayPage));
 }) {
   const requests = [];
-  const listen = async (server) => {
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    t.after(async () => {
-      const closed = new Promise((resolve) => server.close(resolve));
-      server.closeAllConnections();
-      await closed;
-    });
-    return `http://127.0.0.1:${server.address().port}`;
-  };
-  const upstream = await listen(http.createServer((req, res) => {
+  const upstream = await listen(t, http.createServer((req, res) => {
     requests.push({ url: req.url, headers: req.headers });
     respond(req, res);
   }));
   const logs = [];
   const server = createProxyServer({ config: { ...config, upstream: `${upstream}/base` }, useWorker: false,
     log: createLogger({ level: 'debug', write: entry => logs.push(entry) }) });
-  return { url: await listen(server), requests, logs };
+  return { url: await listen(t, server), requests, logs };
 }
+
+test('admin hours and relative usage follow key and credential filters and subtract safeguard time once', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: start + 86400000 });
+  const row = { source: 'copilot', created_at_ms: start, api_key_id: 'k', api_key_name: 'example',
+    upstream_credential: "user's account", root_session_id: 'parent', session_id: 'session',
+    request_id: 'one', request_outcome: 'completed', duration_ms: 2000, first_token_ms: 500,
+    safeguard_duration_ms: 500, output_tokens: 10, total_cost_nanos: 15, cost_currency: 'USD' };
+  const { path } = await createUsageDb(t, [
+    row, { ...row, request_id: 'shared' }, { ...row, request_id: 'shared', output_tokens: 30 },
+    { ...row, api_key_id: 'other', model: 'other', session_id: 'other' },
+    { ...row, api_key_id: null, request_id: 'missing', model: 'unattributed' },
+    { ...row, upstream_credential: 'second', request_id: 'second', model: 'second' },
+  ]);
+  const env = await serve(t, { sqliteDbPath: path }, (req, res) => {
+    assert.equal(req.url, '/base/admin/token-usage/events?period=today&page_size=1');
+    res.writeHead(req.headers['x-api-key'] === 'fixture' ? 200 : 401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(todayPage));
+  });
+  const filter = new URLSearchParams({ api_key_id: 'k', upstream_provider: 'github-copilot', upstream_credential: row.upstream_credential });
+  const read = async (route, params = filter) => {
+    const period = route === '/hourly' ? 'today' : '-1d';
+    const response = await fetch(`${env.url}/admin/token-usage${route}?period=${period}&${params}`,
+      { headers: { 'x-api-key': 'fixture', origin } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('access-control-allow-origin'), null);
+    return response.json();
+  };
+  const summary = await read('');
+  assert.deepEqual(summary.upstreamCredentials.map(row => row.credential), ['second', "user's account"]);
+  assert.equal(summary.totals.request_count, 3);
+  assert.equal(summary.totals.costs[0].total_cost_nanos, 45);
+  assert.equal(summary.byModel[0].output_tokens_per_second, 25);
+  const daily = await read('/daily');
+  assert.deepEqual(daily.days[0].byModel, summary.byModel);
+  assert.deepEqual(daily.upstreamCredentials, summary.upstreamCredentials);
+  assert.equal((await read('/sessions')).items[0].total_tokens, 50);
+  assert.deepEqual((await read('/hourly')).hours[0].byModel, [{ model: 'model-a', output_tokens_per_second: 25 }]);
+  const events = await read('/events');
+  assert.deepEqual(events.items.map(event => event.output_tokens_per_second), [null, null, 10]);
+  assert.equal(events.items[2].safeguard_duration_ms, 500);
+  assert.equal(events.items[2].root_session_id, 'parent');
+  assert.equal(events.items[2].upstream_credential, row.upstream_credential);
+  assert.equal((await read('', 'api_key_id=__unattributed__')).byModel[0].model, 'unattributed');
+  assert.equal((await fetch(env.url + '/admin/token-usage/hourly')).status, 401);
+  assert.equal((await fetch(env.url + '/admin/__session-titles')).status, 401);
+});
 
 test('hourly HTTP queries use the authenticated upstream Today boundary and preserve native daily responses', async (t) => {
   const { path } = await createUsageDb(t, [

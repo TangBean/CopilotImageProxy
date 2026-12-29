@@ -32,7 +32,8 @@ export async function createUsageDb(t, rows = [], { wal = false } = {}) {
     cache_read_input_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
     total_tokens INTEGER NOT NULL DEFAULT 0, total_nano_aiu INTEGER,
     cost_currency TEXT, total_cost_nanos INTEGER, cost_source TEXT,
-    request_id TEXT, first_token_ms REAL, duration_ms REAL, request_outcome TEXT
+    request_id TEXT, first_token_ms REAL, duration_ms REAL, request_outcome TEXT,
+    safeguard_duration_ms REAL, root_session_id TEXT, api_key_id TEXT, api_key_name TEXT, upstream_credential TEXT
   );
   CREATE INDEX idx_token_usage_events_created_at_ms ON token_usage_events(created_at_ms);
   CREATE INDEX idx_token_usage_events_request_id ON token_usage_events(request_id);`);

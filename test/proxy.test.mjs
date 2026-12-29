@@ -685,59 +685,81 @@ test('missing or unreadable session indexes return empty mappings and recover wi
   assert.equal(env.requests.length, 5);
 });
 
-const usageViewerHtml = await readFile(new URL('./fixtures/usage-viewer.v2.9.15.html', import.meta.url), 'utf8');
+const usageViewerHtml = '<!doctype html><html lang="zh"><head><title>用量</title>' +
+  '<script type="module" src="/console/assets/index-sample.js"></script>' +
+  '<link rel="stylesheet" href="/console/theme.css"></head><body><div id="root"></div></body></html>';
+const client = '<script type="module" async src="/__cip/usage-viewer-client.mjs"></script>';
 const viewerValidators = {
   etag: '"upstream-html"', 'content-md5': 'upstream-md5', digest: 'sha-256=upstream-digest',
   'content-digest': 'sha-256=:upstream-digest:', 'repr-digest': 'sha-256=:upstream-digest:',
   'last-modified': 'Sat, 31 Oct 2026 10:00:00 GMT',
 };
 
-test('usage viewer preserves non-UTF-8 bytes outside its ASCII edits', { timeout: TEST_TIMEOUT }, async (t) => {
-  assert.ok(usageViewerHtml.includes('<title>Copilot API Dashboard</title>'));
-  const bytes = Buffer.from(usageViewerHtml.replace('<title>Copilot API Dashboard</title>', '<title>caf\u00e9</title>'), 'latin1');
-  const env = await setup(t, { config: { port: 18042 }, handle: (_req, res) => {
-    res.writeHead(200, { 'content-type': 'text/html; charset=iso-8859-1', 'content-length': String(bytes.length) });
-    res.end(bytes);
-  } });
-  const result = await send(env.url, { method: 'GET', path: '/usage-viewer' });
-  assert.equal(result.status, 200);
-  assert.equal(result.headers['content-type'], 'text/html; charset=iso-8859-1');
-  assert.ok(result.body.includes(Buffer.from('caf\u00e9', 'latin1')));
-  assert.ok(result.body.includes('http://127.0.0.1:18042/usage'));
-  assert.ok(result.body.includes('/__session-titles'));
-  assert.equal(Number(result.headers['content-length']), result.body.length);
-  assert.deepEqual(result.body.subarray(0, result.body.indexOf('<script>')), bytes.subarray(0, bytes.indexOf('<script>')));
-  assert.deepEqual(result.body.subarray(result.body.lastIndexOf('</body>')), bytes.subarray(bytes.lastIndexOf('</body>')));
+test('legacy usage bookmarks redirect to the same-origin Console with period and tab', async t => {
+  const env = await setup(t);
+  for (const [suffix, location] of [
+    ['', '/console/usage'],
+    ['?period=week&tab=models', '/console/usage?period=week&tab=models'],
+    ['?endpoint=https%3A%2F%2Fexample.invalid%2Fusage&period=-34+D&tab=usage', '/console/usage?period=-34day&tab=usage'],
+  ]) {
+    const result = await send(env.url, { method: 'GET', path: '/usage-viewer' + suffix });
+    assert.equal(result.status, 302);
+    assert.equal(result.headers.location, location);
+    assert.equal(result.headers['cache-control'], 'no-store');
+  }
+  assert.equal(env.requests.length, 0);
 });
 
-test('usage viewer rewrites the configured origin and injects a static script with correct headers', { timeout: TEST_TIMEOUT }, async (t) => {
+test('both Console views add one independent module and preserve upstream markup, theme and CSP', async t => {
   const bytes = Buffer.from(usageViewerHtml);
-  const sessionIndexPath = await sessionIndexFixture(t, JSON.stringify({ id: 'thread', thread_name: 'TITLE_MUST_NOT_BE_EMBEDDED', updated_at: '2026-10-31T10:00:00Z' }));
-  for (const host of ['127.0.0.1', '::1']) {
-    const env = await setup(t, { config: { sessionIndexPath, host, port: 18042 }, handle: (_req, res) => {
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=UTF-8', 'content-encoding': 'identity',
-        'content-length': String(bytes.length), ...viewerValidators, 'x-upstream-marker': 'kept',
-      });
-      res.write(bytes.subarray(0, 70)); res.end(bytes.subarray(70));
-    } });
-    const path = '/usage-viewer?endpoint=http%3A%2F%2Fexample.invalid%2Fusage';
-    const result = await send(env.url, { method: 'GET', path, headers: { host: 'untrusted.invalid:9999', 'accept-encoding': 'gzip, deflate' } });
-    const html = result.body.toString();
-    const originHost = host === '::1' ? '[::1]' : host;
+  const csp = "default-src 'self'; script-src 'self' 'sha256-theme'; connect-src 'self'";
+  const env = await setup(t, { handle: (_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=UTF-8', 'content-encoding': 'identity',
+      'content-length': String(bytes.length), ...viewerValidators, 'content-security-policy': csp,
+    });
+    res.write(bytes.subarray(0, 70)); res.end(bytes.subarray(70));
+  } });
+  for (const path of ['/console', '/console/', '/console/index.html', '/console/usage', '/console/usage/?period=-1d']) {
+    const result = await send(env.url, { method: 'GET', path, headers: { 'accept-encoding': 'gzip' } });
     assert.equal(result.status, 200);
-    assert.ok(html.includes(`"http://${originHost}:18042/usage"`));
-    assert.ok(!html.includes('const DEFAULT_ENDPOINT = "http://localhost:4141/usage";'));
-    assert.ok(!html.includes('TITLE_MUST_NOT_BE_EMBEDDED'));
-    assert.ok(html.includes('/__session-titles'));
+    const script = path.includes('-1d') ? client.replace('.mjs', '.mjs?period=-1day') : client;
+    assert.equal(result.body.toString(), usageViewerHtml.replace('<head>', '<head>\n    ' + script));
     assert.equal(Number(result.headers['content-length']), result.body.length);
-    assert.notEqual(result.body.length, html.length, 'UTF-8 length must count bytes');
-    assert.equal(result.headers['content-type'], 'text/html; charset=UTF-8');
-    assert.equal(result.headers['x-upstream-marker'], 'kept');
+    assert.equal(result.headers['content-security-policy'], csp);
+    assert.equal(result.headers['cache-control'], 'no-store');
     for (const header of Object.keys(viewerValidators)) assert.equal(result.headers[header], undefined, header);
-    assert.equal(env.requests[0].url, path);
-    assert.equal(env.requests[0].headers['accept-encoding'], 'identity');
+    assert.equal(env.requests.at(-1).url, path);
+    assert.equal(env.requests.at(-1).headers['accept-encoding'], 'identity');
   }
+});
+
+test('native modules with arbitrary new internals and filenames are served byte-for-byte', async t => {
+  const script = Buffer.from('const usage = { tokenUsageDaily: summary?.days ? summary : null };');
+  const env = await setup(t, { handle: (_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'public, max-age=31536000, immutable',
+      'content-length': script.length, ...viewerValidators,
+    });
+    res.end(script);
+  } });
+  for (const name of ['index-changed', 'UsageConsole-new', 'TokenUsagePanel-split', 'app-vNext']) {
+    const path = '/console/assets/' + name + '.js?rev=13';
+    const result = await send(env.url, { method: 'GET', path });
+    assert.equal(env.requests.at(-1).url, path);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, script);
+    assert.equal(result.headers.etag, viewerValidators.etag);
+    assert.match(result.headers['cache-control'], /immutable/);
+  }
+  for (const name of ['usage-viewer-client.mjs', 'usage-trends.mjs']) {
+    const response = await send(env.url, { method: 'GET', path: '/__cip/' + name });
+    assert.equal(response.status, 200);
+    assert.match(response.headers['content-type'], /javascript/);
+    assert.equal(response.headers['cache-control'], 'no-store');
+    assert.deepEqual(response.body, await readFile(new URL('../src/' + name, import.meta.url)));
+  }
+  assert.equal(env.requests.length, 4);
 });
 
 test('usage viewer passes unsupported responses through with original status, headers, and bytes', { timeout: TEST_TIMEOUT }, async (t) => {
@@ -755,7 +777,7 @@ test('usage viewer passes unsupported responses through with original status, he
     res.writeHead(fixture.status ?? 200, headers); res.end(fixture.body);
   } });
   for (const fixture of cases) {
-    const result = await send(env.url, { method: 'GET', path: `/usage-viewer?case=${fixture.name}`, headers: { 'accept-encoding': 'gzip' } });
+    const result = await send(env.url, { method: 'GET', path: `/console/usage?case=${fixture.name}`, headers: { 'accept-encoding': 'gzip' } });
     assert.equal(result.status, fixture.status ?? 200, fixture.name);
     assert.deepEqual(result.body, fixture.body, fixture.name);
     assert.equal(Number(result.headers['content-length']), fixture.body.length);
@@ -767,45 +789,23 @@ test('usage viewer passes unsupported responses through with original status, he
   }
 });
 
-test('relative-day viewer rejects incompatible successful responses instead of serving an unpatched page', { timeout: TEST_TIMEOUT }, async (t) => {
-  for (const fixture of [
-    { type: 'text/html', encoding: 'gzip', body: gzipSync(usageViewerHtml) },
-    { type: 'text/plain', body: Buffer.from(usageViewerHtml) },
-    { body: Buffer.from(usageViewerHtml) },
-    { type: 'text/html', status: 201, body: Buffer.from(usageViewerHtml) },
+test('Console boot is independent of entry type, script count, build paths and page structure', async t => {
+  for (const body of [
+    usageViewerHtml.replace('type="module"', 'type="text/javascript"'),
+    usageViewerHtml.replace('/console/assets/index-sample.js', '/new/entry.mjs?v=1'),
+    usageViewerHtml.replace('</head>', '<script type="module" src="/console/assets/index-other.js"></script></head>'),
+    '<html><body><script src="/new/app.js"></script></body></html>',
+    usageViewerHtml.replace('<head>', '<head>' + client),
   ]) {
     const env = await setup(t, { handle: (_req, res) => {
-      const headers = { 'content-length': String(fixture.body.length) };
-      if (fixture.type) headers['content-type'] = fixture.type;
-      if (fixture.encoding) headers['content-encoding'] = fixture.encoding;
-      res.writeHead(fixture.status ?? 200, headers);
-      res.end(fixture.body);
-    } });
-    const result = await send(env.url, { method: 'GET', path: '/usage-viewer?period=-1day' });
-    assert.equal(result.status, 502);
-    assert.equal(JSON.parse(result.body).error.code, 'proxy_usage_viewer_incompatible');
-    assert.equal(env.requests.length, 1);
-  }
-});
-
-test('usage viewer returns 502 for missing dashboard integration points', { timeout: TEST_TIMEOUT }, async (t) => {
-  const cases = [
-    usageViewerHtml.replace('const DEFAULT_ENDPOINT', 'const CHANGED_ENDPOINT'),
-    usageViewerHtml.replace('function normalizePeriod(', 'function changedNormalizePeriod('),
-    usageViewerHtml.replace('function renderTokenUsageDailyTrend(', 'function changedDailyTrend('),
-    usageViewerHtml.replace('${renderTokenUsageDailyTrend(', '${changedDailyTrend('),
-    usageViewerHtml.replace('function getCostAmount(', 'function changedCostAmount('),
-  ];
-  for (const body of cases) {
-    const env = await setup(t, { handle: (_req, res) => {
-      res.writeHead(200, { 'content-type': 'text/html' });
+      res.writeHead(200, { 'content-type': 'text/html', ...viewerValidators });
       res.end(body);
     } });
-    const result = await send(env.url, { method: 'GET', path: '/usage-viewer?period=-1day' });
-    assert.equal(result.status, 502);
-    const error = JSON.parse(result.body).error;
-    assert.equal(error.code, 'proxy_usage_viewer_incompatible');
-    assert.match(error.message, /marker|upstream/i);
+    const response = await send(env.url, { method: 'GET', path: '/console/usage?period=-1day' });
+    assert.equal(response.status, 200);
+    const expected = body.includes(client) ? body : body.replace('<head>', '<head>\n    ' + client.replace('.mjs', '.mjs?period=-1day'));
+    assert.equal(response.body.toString(), expected);
+    if (body === expected) assert.equal(response.headers.etag, viewerValidators.etag);
   }
 });
 
@@ -817,7 +817,7 @@ test('usage viewer returns 502 when an eligible HTML response ends prematurely',
     await delay(30);
     res.destroy();
   } });
-  const result = await send(env.url, { method: 'GET', path: '/usage-viewer' });
+  const result = await send(env.url, { method: 'GET', path: '/console/usage' });
   assert.equal(result.status, 502);
   assert.equal(JSON.parse(result.body).error.code, 'proxy_upstream_stream_error');
   assert.equal((await send(env.url, { method: 'GET', path: '/healthz' })).status, 200);

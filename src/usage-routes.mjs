@@ -1,11 +1,10 @@
 import { createSessionTitleReader } from './session-titles.mjs';
 import { createUsageHourlyReader, getUsagePeriod, parseRelativeDayPeriod, readUsageRange, resolveRelativeDayRange, UsageRangeError } from './usage-range.mjs';
 import { readUsageResponse, UsageResponseError } from './usage-response.mjs';
-import { rewriteUsageViewer, UsageViewerError } from './usage-viewer.mjs';
+import { consoleAsset, consolePage, consolePages } from './usage-viewer.mjs';
 
-const rangePaths = new Set(['/token-usage', '/token-usage/daily', '/token-usage/events', '/token-usage/sessions']);
+const rangePaths = new Set(['/token-usage', '/token-usage/daily', '/token-usage/events', '/token-usage/sessions', '/token-usage/traces']);
 const scopeHeader = 'x-api-key-usage-isolated';
-const scopePath = '/token-usage/events?period=today&page_size=1';
 
 function usageHeaders(origin, preflight) {
   const headers = { vary: 'Origin', 'cache-control': 'no-store', 'access-control-expose-headers': scopeHeader };
@@ -30,7 +29,7 @@ function jsonReply(status, headers, value) {
 export function usageErrorReply(error, headers) {
   let detail;
   if (error instanceof UsageRangeError) detail = { type: error.type, message: error.message };
-  else if (error instanceof UsageViewerError || error instanceof UsageResponseError) detail = { code: error.code, message: error.message };
+  else if (error instanceof UsageResponseError) detail = { code: error.code, message: error.message };
   else return null;
   return { ...jsonReply(error.status, headers, { error: detail }), error: detail.type ?? detail.code };
 }
@@ -44,25 +43,41 @@ function isUncompressed(incoming) {
   return !encoding || encoding === 'identity';
 }
 
-async function viewerReply(incoming, headers, signal, config, relative) {
-  if (incoming.statusCode < 200 || incoming.statusCode >= 300) return null;
-  if (incoming.statusCode !== 200 || responseType(incoming) !== 'text/html' || !isUncompressed(incoming)) {
-    if (relative) throw new UsageViewerError('Upstream usage viewer is incompatible: relative-day periods require an uncompressed 200 HTML response.');
-    return null;
-  }
-  const chunks = [];
-  for await (const chunk of incoming) chunks.push(chunk);
-  signal.throwIfAborted();
-  const body = rewriteUsageViewer(Buffer.concat(chunks), config);
-  for (const name of ['content-length', 'content-encoding', 'content-md5', 'digest', 'content-digest', 'repr-digest', 'etag', 'last-modified']) delete headers[name];
-  headers['content-length'] = String(body.length);
-  return { status: 200, headers, body };
+function redirectViewer(params, period) {
+  const query = new URLSearchParams();
+  if (period) query.set('period', parseRelativeDayPeriod(period) ?? period);
+  if (params.has('tab')) query.set('tab', params.get('tab'));
+  const location = '/console/usage' + (query.size ? '?' + query : '');
+  return { reply: { status: 302, headers: { location, 'cache-control': 'no-store' } } };
 }
 
-function localUsageRoute(read, headers, preflight) {
+// Never substitute a global SQLite result for a filter introduced by a new Console.
+function validateLocalFilters(params, route, admin) {
+  const supported = new Set(['period']);
+  if (admin) supported.add('api_key_id');
+  if (admin && route !== '/token-usage/traces') {
+    supported.add('upstream_provider');
+    supported.add('upstream_credential');
+  }
+  if (['/token-usage/events', '/token-usage/sessions', '/token-usage/traces'].includes(route)) {
+    supported.add('page');
+    supported.add('page_size');
+  }
+  if (route === '/token-usage/traces') {
+    supported.add('trace_id');
+    supported.add('outcome');
+  }
+  for (const key of params.keys()) {
+    if (!supported.delete(key)) {
+      throw new UsageRangeError(400, 'invalid_request_error', 'Unsupported or repeated local usage filter.');
+    }
+  }
+}
+
+function localUsageRoute(read, headers, { preflight, admin, traces }) {
   if (preflight) return { reply: { status: 204, headers } };
   return {
-    upstreamPath: scopePath, headers,
+    upstreamPath: `${admin ? '/admin' : ''}/token-usage/${traces ? 'traces' : 'events'}?period=today&page_size=1`, headers,
     async readResponse(incoming, relayHeaders, signal) {
       const isolation = incoming.headers[scopeHeader];
       if (isolation !== undefined) headers[scopeHeader] = isolation;
@@ -80,8 +95,9 @@ function localUsageRoute(read, headers, preflight) {
         throw new UsageRangeError(502, 'usage_scope_unavailable', 'Expected an uncompressed 200 JSON Today usage response from upstream.');
       }
       const page = await readUsageResponse(incoming, { signal });
-      if (page.period !== 'today' || !Array.isArray(page.items) ||
-          !Number.isSafeInteger(page.range?.start_ms) || !Number.isSafeInteger(page.range?.end_ms)) {
+      const valid = traces ? Number.isSafeInteger(page.total) && page.total >= 0 :
+        page.period === 'today' && Number.isSafeInteger(page.range?.start_ms) && Number.isSafeInteger(page.range?.end_ms);
+      if (!valid || !Array.isArray(page.items)) {
         throw new UsageRangeError(502, 'usage_scope_unavailable', 'Upstream did not return a valid Today usage page.');
       }
       const usage = await read(page.range, signal);
@@ -95,34 +111,48 @@ export function createUsageRouter(config) {
   const readTitles = createSessionTitleReader(config.sessionIndexPath);
   const readHourly = createUsageHourlyReader(config);
   return (req, path) => {
+    if (req.method === 'GET' && path.startsWith('/__cip/')) return consoleAsset(path);
     const preflight = req.method === 'OPTIONS';
     const canRead = req.method === 'GET' || preflight;
-    if (path === '/__session-titles') {
-      return canRead ? localUsageRoute(readTitles, { 'cache-control': 'no-store' }, preflight) : null;
+    const admin = path.startsWith('/admin/');
+    const route = admin ? path.slice('/admin'.length) : path;
+    const traces = route === '/token-usage/traces';
+    const scope = { preflight, admin, traces };
+    if (route === '/__session-titles') {
+      return canRead ? localUsageRoute(readTitles, { 'cache-control': 'no-store' }, scope) : null;
     }
-    if (!rangePaths.has(path) && path !== '/token-usage/hourly' && path !== '/usage-viewer') return null;
+    const page = consolePages.has(path);
+    if (!rangePaths.has(route) && route !== '/token-usage/hourly' && path !== '/usage-viewer' && !page) return null;
     const params = new URL(req.url, 'http://localhost').searchParams;
+    const headers = admin ? { 'cache-control': 'no-store' } : usageHeaders(req.headers.origin, preflight);
     try {
       const period = getUsagePeriod(params);
-      if (path === '/token-usage/hourly') {
+      if (route === '/token-usage/hourly') {
         if (period !== null && period !== 'today') throw new UsageRangeError(400, 'invalid_request_error', 'Hourly usage supports period=today only.');
         if (!canRead) throw new UsageRangeError(405, 'invalid_request_error', 'Hourly usage supports GET only.');
-        return localUsageRoute(readHourly, usageHeaders(req.headers.origin, preflight), preflight);
+        validateLocalFilters(params, route, admin);
+        return localUsageRoute((range, signal) => readHourly(range, signal, admin ? params : undefined), headers, scope);
       }
       if (!canRead) {
         parseRelativeDayPeriod(period);
         return null;
       }
       const range = resolveRelativeDayRange(period, config.usageTimezone);
-      if (path === '/usage-viewer') {
-        return preflight ? null : { upstreamPath: req.url,
-          readResponse: (incoming, headers, signal) => viewerReply(incoming, headers, signal, config, range !== null) };
+      if (path === '/usage-viewer') return preflight ? null : redirectViewer(params, period);
+      if (page) {
+        const relative = parseRelativeDayPeriod(period);
+        return preflight ? null : {
+          upstreamPath: req.url,
+          readResponse: (incoming, headers, signal) => consolePage(incoming, headers, signal, relative),
+        };
       }
       if (range === null) return null;
+      if (traces && !admin && params.has('export')) return { reply: { status: 404, headers } };
+      validateLocalFilters(params, route, admin);
       const read = (_upstreamRange, signal) => readUsageRange(path, params, range, config.sqliteDbPath, { signal });
-      return localUsageRoute(read, usageHeaders(req.headers.origin, preflight), preflight);
+      return localUsageRoute(read, headers, scope);
     } catch (error) {
-      const reply = usageErrorReply(error, usageHeaders(req.headers.origin, false));
+      const reply = usageErrorReply(error, headers);
       if (!reply) throw error;
       return { reply };
     }

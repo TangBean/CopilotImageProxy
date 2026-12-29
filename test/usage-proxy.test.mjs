@@ -1,35 +1,24 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
 import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createProxyServer } from '../src/server.mjs';
 import { createUsageDb } from './helpers/usage-db.mjs';
+import { listen } from './helpers/usage-http.mjs';
 
 const routes = ['/token-usage', '/token-usage/daily', '/token-usage/events', '/token-usage/sessions'];
 const scopePath = '/token-usage/events?period=today&page_size=1';
-const viewerHtml = readFileSync(new URL('./fixtures/usage-viewer.v2.9.15.html', import.meta.url));
+const viewerHtml = '<!doctype html><html><head><script type="module" src="/console/main.js"></script></head><body></body></html>';
 
 const todayPage = JSON.stringify({ period: 'today', range: { start_ms: 0, end_ms: 100 }, items: [] });
 
 async function serve(t, config, responseBody = url => url === scopePath ? todayPage : JSON.stringify({ forwarded: url })) {
   const requests = [];
-  const listen = async (server) => {
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    t.after(async () => {
-      const closed = new Promise((resolve) => server.close(resolve));
-      server.closeAllConnections();
-      await closed;
-    });
-    return `http://127.0.0.1:${server.address().port}`;
-  };
-  const upstream = await listen(http.createServer((req, res) => {
+  const upstream = await listen(t, http.createServer((req, res) => {
     requests.push(req.url);
-    if (req.url.startsWith('/usage-viewer?')) {
+    if (req.url.startsWith('/console/usage?')) {
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end(viewerHtml);
       return;
@@ -38,7 +27,7 @@ async function serve(t, config, responseBody = url => url === scopePath ? todayP
     res.end(responseBody(req.url));
   }));
   const proxy = createProxyServer({ config: { ...config, upstream }, useWorker: false });
-  return { url: await listen(proxy), requests };
+  return { url: await listen(t, proxy), requests };
 }
 
 async function missingDatabase(t) {
@@ -146,7 +135,7 @@ test('relative-day aliases and arbitrary day counts agree across all four HTTP e
 test('invalid periods and explicit date parameters fail locally even without a database', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-04T00:00:00Z') });
   const env = await serve(t, { sqliteDbPath: await missingDatabase(t) });
-  for (const route of [...routes, '/usage-viewer']) {
+  for (const route of [...routes, '/usage-viewer', '/console/usage', '/console/usage/', '/admin/token-usage']) {
     for (const query of [
       'period=-0d', 'period=-0day', 'period=-01d', 'period=-01day', 'period=-1',
       'period=-1.5d', 'period=-1.5day', 'period=-xd', 'period=-xday', 'period=-1days',
@@ -203,15 +192,17 @@ test('the 1970 local-date boundary applies to all endpoints and the viewer befor
       const pagePath = `/usage-viewer?period=-${maxDays}d`;
       const page = await fetch(`${env.url}${pagePath}`);
       assert.equal(page.status, 200);
-      assert.match(await page.text(), /id="token-usage-period"/);
-      for (const route of [...routes, '/usage-viewer']) {
+      const consolePath = `/console/usage?period=-${maxDays}day`;
+      assert.equal(page.url, env.url + consolePath);
+      assert.ok((await page.text()).includes('/__cip/usage-viewer-client.mjs'));
+      for (const route of [...routes, '/usage-viewer', '/console/usage']) {
         const response = await fetch(`${env.url}${route}?period=-${maxDays + 1}d`);
         assert.equal(response.status, 400, route);
         const body = await response.json();
         assert.equal(body.error.type, 'invalid_request_error');
         assert.match(body.error.message, /1970-01-01/);
       }
-      assert.deepEqual(env.requests, [...routes.map(() => scopePath), pagePath]);
+      assert.deepEqual(env.requests, [...routes.map(() => scopePath), consolePath]);
     });
   }
 });
@@ -224,6 +215,56 @@ test('relative usage returns 501 on all endpoints when SQLite is unavailable', a
     assert.equal((await response.json()).error.type, 'usage_range_unavailable');
   }
   assert.deepEqual(env.requests, routes.map(() => scopePath));
+});
+
+test('relative trace pages use trace authorization, filter the full day and preserve read-only redaction', async t => {
+  const start = Date.parse('2026-12-04T16:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: start + 86400000 });
+  const { db, path } = await createUsageDb(t, [
+    { request_id: 'one', model: 'first' }, { request_id: 'one', model: 'second' },
+    { request_id: 'one', model: 'first' }, { request_id: 'two', model: 'another' },
+  ]);
+  db.exec(`CREATE TABLE request_traces (
+    request_id TEXT, trace_id TEXT, created_at_ms INTEGER, api_key_id TEXT, requested_model TEXT,
+    actual_model TEXT, provider_name TEXT, outcome TEXT, status INTEGER, duration_ms REAL,
+    first_token_ms REAL, attempt_count INTEGER, detail TEXT
+  )`);
+  const insert = db.prepare(`INSERT INTO request_traces VALUES
+    (?, 'trace', ?, ?, 'requested', 'actual', 'provider', ?, 200, 350, 200, 1, 'private')`);
+  insert.run('before', start - 1, 'a', 'completed');
+  insert.run('one', start, 'a', 'completed');
+  insert.run('two', start + 1, 'b', 'error');
+  insert.run('after', start + 86400000, 'a', 'completed');
+  const env = await serve(t, { sqliteDbPath: path }, () => JSON.stringify({ items: [], total: 0 }));
+  const read = async route => (await fetch(env.url + route)).json();
+  const page = await read('/token-usage/traces?period=-1d&page_size=1&page=2');
+  assert.equal(page.total, 2);
+  assert.deepEqual(page.items.map(item => item.request_id), ['one']);
+  assert.equal(page.items[0].actual_model, null);
+  assert.equal(page.items[0].provider_name, null);
+  assert.deepEqual(page.items[0].usage_models, ['first', 'second']);
+  assert.equal('detail' in page.items[0], false);
+  const admin = await read('/admin/token-usage/traces?period=-1d&api_key_id=b&trace_id=trace&outcome=error');
+  assert.equal(admin.total, 1);
+  assert.equal(admin.items[0].actual_model, 'actual');
+  assert.equal('usage_models' in admin.items[0], false);
+  assert.equal((await fetch(env.url + '/token-usage/traces?period=-1d&export=1')).status, 404);
+  assert.deepEqual(env.requests, ['/token-usage/traces?period=today&page_size=1', '/admin/token-usage/traces?period=today&page_size=1']);
+});
+
+test('new or ambiguous filters stay on native requests and cannot broaden local queries', async t => {
+  const env = await serve(t, {});
+  for (const path of [
+    '/admin/token-usage?period=-1d&project=one', '/token-usage/daily?period=-1d&project=one',
+    '/admin/token-usage/hourly?period=today&project=one',
+    '/admin/token-usage/events?period=-1d&api_key_id=a&api_key_id=b',
+  ]) {
+    assert.equal((await fetch(env.url + path)).status, 400);
+  }
+  assert.deepEqual(env.requests, []);
+  const path = '/admin/token-usage/daily?period=last_7_days&project=one';
+  assert.equal((await fetch(env.url + path)).status, 200);
+  assert.deepEqual(env.requests, [path]);
 });
 
 test('ordinary periods keep their complete upstream URLs without requiring SQLite', async (t) => {

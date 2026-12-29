@@ -4,6 +4,8 @@ import { resolveUsageDatabasePath } from './usage-db-path.mjs';
 const DAY_MS = 86400000;
 const HOUR_MS = 3600000;
 const COST_NANOS_PER_UNIT = 1e9;
+const providerColumn = "CASE WHEN source = 'copilot' THEN 'github-copilot' ELSE provider_name END";
+const generationTime = 'duration_ms - first_token_ms - COALESCE(safeguard_duration_ms, 0)';
 const requiredColumns = [
   'id', 'created_at_ms', 'created_at_utc', 'trace_id', 'session_id', 'user_id', 'user_agent',
   'source', 'endpoint', 'provider_name', 'model', 'input_tokens', 'output_tokens',
@@ -67,6 +69,53 @@ async function openUsageDatabase(path, options) {
   return new DatabaseSync(path, options);
 }
 
+function keyFilter(admin, params) {
+  const key = params.get('api_key_id');
+  if (!admin || key === null) return { where: [], bindings: {} };
+  if (key === '__unattributed__') return { where: ['api_key_id IS NULL'], bindings: {} };
+  return { where: ['api_key_id = :key'], bindings: { ':key': key } };
+}
+
+// Bind the same scope to every aggregate, including sibling rows of a timed request.
+function usageScope(db, columns, admin, params, includeCredential = true) {
+  const { where, bindings } = keyFilter(admin, params);
+  const provider = params.get('upstream_provider');
+  const credential = params.get('upstream_credential');
+  if (admin && includeCredential && provider && credential && !provider.includes('\0') && !credential.includes('\0')) {
+    where.push(`(${providerColumn}) = :provider`, 'upstream_credential = :credential');
+    bindings[':provider'] = provider;
+    bindings[':credential'] = credential;
+  }
+  const missing = ['safeguard_duration_ms', 'root_session_id', 'api_key_id', 'api_key_name', 'upstream_credential']
+    .filter(name => !columns.has(name)).map(name => `, NULL AS ${name}`).join('');
+  const filter = where.length ? ' WHERE ' + where.join(' AND ') : '';
+  const table = missing || filter ? `(SELECT *${missing} FROM token_usage_events${filter})` : 'token_usage_events';
+  return { db, table, bindings, admin };
+}
+
+function readSnapshot(db, columns, query) {
+  const { range } = query;
+  const admin = query.pathname.startsWith('/admin/');
+  const pathname = admin ? query.pathname.slice('/admin'.length) : query.pathname;
+  const params = new URLSearchParams(query.params);
+  if (pathname === '/token-usage/traces') return getTraces(db, range, params, admin);
+
+  const scope = usageScope(db, columns, admin, params);
+  if (pathname === '/token-usage/hourly') return getUsageHours(scope, range);
+  const result = getUsageRange(scope, pathname, params, range);
+  if (admin && (pathname === '/token-usage' || pathname === '/token-usage/daily')) {
+    // The credential picker lists all choices for this key, even while one is selected.
+    const keys = usageScope(db, columns, admin, params, false);
+    result.upstreamCredentials = db.prepare(`
+      SELECT DISTINCT ${providerColumn} AS provider, upstream_credential AS credential
+      FROM ${keys.table} WHERE created_at_ms >= ? AND created_at_ms < ?
+        AND TRIM(upstream_credential) <> '' AND (${providerColumn}) IS NOT NULL
+      ORDER BY provider, credential
+    `).all(keys.bindings, range.startMs, range.endMs);
+  }
+  return result;
+}
+
 export async function executeUsageQuery(sqliteDbPath, query, openDatabase = openUsageDatabase) {
   let db;
   try {
@@ -79,9 +128,7 @@ export async function executeUsageQuery(sqliteDbPath, query, openDatabase = open
       throw new UsageRangeError(501, 'usage_range_unavailable',
         'Usage aggregation requires a compatible token_usage_events schema.');
     }
-    const result = query.pathname === '/token-usage/hourly'
-      ? getUsageHours(db, query.range)
-      : getUsageRange(db, query.pathname, new URLSearchParams(query.params), query.range);
+    const result = readSnapshot(db, columns, query);
     db.exec('COMMIT');
     return result;
   } catch (error) {
@@ -104,15 +151,15 @@ export function readUsageRange(pathname, params, range, sqliteDbPath, { signal, 
   return queryUsage(sqliteDbPath, query, signal, openDatabase);
 }
 
-function getUsageRange(db, pathname, params, range) {
-  const dataStartMs = db.prepare('SELECT MIN(created_at_ms) AS start_ms FROM token_usage_events').get().start_ms;
+function getUsageRange(scope, pathname, params, range) {
+  const dataStartMs = scope.db.prepare(`SELECT MIN(created_at_ms) AS start_ms FROM ${scope.table}`).get(scope.bindings).start_ms;
   const base = { period: 'custom', range: rangePayload(range), data_start_ms: dataStartMs };
   if (pathname === '/token-usage/events' || pathname === '/token-usage/sessions') {
-    return { ...base, ...getUsagePage(db, range, params, pathname.endsWith('/sessions')) };
+    return { ...base, ...getUsagePage(scope, range, params, pathname.endsWith('/sessions')) };
   }
   const result = {
-    ...base, byModel: getModelSummaries(db, range),
-    totals: totalsFromRow(getTotalsRow(db, range), getCostRows(db, range)),
+    ...base, byModel: getModelSummaries(scope, range),
+    totals: totalsFromRow(getTotalsRow(scope, range), getCostRows(scope, range)),
   };
   if (pathname === '/token-usage/daily') {
     result.days = [{
@@ -128,34 +175,35 @@ function isTimestamp(value) {
 }
 
 export function createUsageHourlyReader({ sqliteDbPath = null } = {}, { openDatabase } = {}) {
-  return async (upstreamRange, signal) => {
+  return async (upstreamRange, signal, adminParams) => {
     const range = { startMs: upstreamRange?.start_ms, endMs: upstreamRange?.end_ms };
     if (!isTimestamp(range.startMs) || !isTimestamp(range.endMs) ||
         range.endMs < range.startMs || range.endMs - range.startMs > DAY_MS) {
       throw new UsageRangeError(502, 'usage_hourly_unavailable', 'Upstream Today usage did not provide a valid day range.');
     }
-    return queryUsage(sqliteDbPath, { pathname: '/token-usage/hourly', range }, signal, openDatabase);
+    const pathname = adminParams ? '/admin/token-usage/hourly' : '/token-usage/hourly';
+    return queryUsage(sqliteDbPath, { pathname, range, params: adminParams?.toString() }, signal, openDatabase);
   };
 }
 
-function getUsageHours(db, range) {
+function getUsageHours(scope, range) {
   const hours = Array.from({ length: 24 }, (_, index) => ({
     hour: `${String(index).padStart(2, '0')}:00`,
     start_ms: range.startMs + index * HOUR_MS,
     end_ms: range.startMs + (index + 1) * HOUR_MS,
     byModel: [],
   }));
-  for (const row of getModelTimingRows(db, range, true)) {
+  for (const row of getModelTimingRows(scope, range, true)) {
     hours[row.hour].byModel.push({
       model: stringFromRow(row, 'model') || 'unknown',
       output_tokens_per_second: nullableNumberFromRow(row, 'output_tokens_per_second'),
     });
   }
-  const byModel = db.prepare(`
-    SELECT model FROM token_usage_events
+  const byModel = scope.db.prepare(`
+    SELECT model FROM ${scope.table}
     WHERE created_at_ms >= ? AND created_at_ms < ?
     GROUP BY model ORDER BY COALESCE(SUM(total_tokens), 0) DESC, model ASC
-  `).all(range.startMs, range.endMs).map(row => ({ model: stringFromRow(row, 'model') || 'unknown' }));
+  `).all(scope.bindings, range.startMs, range.endMs).map(row => ({ model: stringFromRow(row, 'model') || 'unknown' }));
   return { period: 'today', range: rangePayload(range), hours, byModel };
 }
 
@@ -268,10 +316,11 @@ function nullableStringFromRow(row, key) {
 }
 function outputTokensPerSecond(row) {
   const first = nullableNumberFromRow(row, 'first_token_ms');
-  const duration = nullableNumberFromRow(row, 'duration_ms');
+  const generation = nullableNumberFromRow(row, 'generation_ms');
   const output = numberFromRow(row, 'output_tokens');
-  if (row.request_outcome !== 'completed' || row.usage_event_count !== 1 || first === null || first < 0 || duration === null || duration <= first || output <= 0) return null;
-  const rate = output * 1e3 / (duration - first);
+  if (row.request_outcome !== 'completed' || row.usage_event_count !== 1 || first === null || first < 0 ||
+      generation === null || generation <= 0 || output <= 0) return null;
+  const rate = output * 1e3 / generation;
   return Number.isFinite(rate) ? rate : null;
 }
 function usageEventFromRow(row) {
@@ -279,6 +328,7 @@ function usageEventFromRow(row) {
     request_id: nullableStringFromRow(row, 'request_id'),
     first_token_ms: nullableNumberFromRow(row, 'first_token_ms'),
     duration_ms: nullableNumberFromRow(row, 'duration_ms'),
+    safeguard_duration_ms: nullableNumberFromRow(row, 'safeguard_duration_ms'),
     request_outcome: nullableStringFromRow(row, 'request_outcome'),
     output_tokens_per_second: outputTokensPerSecond(row),
     cache_creation_input_tokens: numberFromRow(row, 'cache_creation_input_tokens'),
@@ -292,16 +342,20 @@ function usageEventFromRow(row) {
     model: stringFromRow(row, 'model') || 'unknown',
     output_tokens: numberFromRow(row, 'output_tokens'),
     provider_name: nullableStringFromRow(row, 'provider_name'),
+    root_session_id: nullableStringFromRow(row, 'root_session_id'),
     session_id: stringFromRow(row, 'session_id'),
     source: stringFromRow(row, 'source'),
     total_nano_aiu: nullableNumberFromRow(row, 'total_nano_aiu'),
     total_tokens: numberFromRow(row, 'total_tokens'),
     trace_id: stringFromRow(row, 'trace_id'),
     user_id: stringFromRow(row, 'user_id'),
+    api_key_id: stringFromRow(row, 'api_key_id') || null,
+    api_key_name: stringFromRow(row, 'api_key_name') || null,
+    ...(Object.hasOwn(row, 'upstream_credential') ? { upstream_credential: row.upstream_credential } : {}),
     user_agent: stringFromRow(row, 'user_agent'),
   };
 }
-function getTotalsRow(db, range) {
+function getTotalsRow({ db, table, bindings }, range) {
   return db.prepare(`
     SELECT
       COUNT(*) AS request_count,
@@ -311,11 +365,11 @@ function getTotalsRow(db, range) {
       COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens,
       SUM(total_nano_aiu) AS total_nano_aiu,
       COALESCE(SUM(total_tokens), 0) AS total_tokens
-    FROM token_usage_events
+    FROM ${table}
     WHERE created_at_ms >= ? AND created_at_ms < ?
-  `).get(range.startMs, range.endMs);
+  `).get(bindings, range.startMs, range.endMs);
 }
-function getModelRows(db, range) {
+function getModelRows({ db, table, bindings }, range) {
   return db.prepare(`
     SELECT
       model,
@@ -326,34 +380,34 @@ function getModelRows(db, range) {
       COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens,
       SUM(total_nano_aiu) AS total_nano_aiu,
       COALESCE(SUM(total_tokens), 0) AS total_tokens
-    FROM token_usage_events
+    FROM ${table}
     WHERE created_at_ms >= ? AND created_at_ms < ?
     GROUP BY model
     ORDER BY total_tokens DESC, model ASC
-  `).all(range.startMs, range.endMs);
+  `).all(bindings, range.startMs, range.endMs);
 }
-function getCostRows(db, range) {
+function getCostRows({ db, table, bindings }, range) {
   return db.prepare(`
     SELECT cost_currency, COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
-    FROM token_usage_events
+    FROM ${table}
     WHERE created_at_ms >= ? AND created_at_ms < ?
       AND cost_currency IS NOT NULL AND total_cost_nanos IS NOT NULL
     GROUP BY cost_currency
     ORDER BY cost_currency ASC
-  `).all(range.startMs, range.endMs).flatMap((row) => {
+  `).all(bindings, range.startMs, range.endMs).flatMap((row) => {
     const cost = costFromRow(row);
     return cost ? [cost] : [];
   });
 }
-function getModelCostMap(db, range) {
+function getModelCostMap({ db, table, bindings }, range) {
   const rows = db.prepare(`
     SELECT model, cost_currency, COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
-    FROM token_usage_events
+    FROM ${table}
     WHERE created_at_ms >= ? AND created_at_ms < ?
       AND cost_currency IS NOT NULL AND total_cost_nanos IS NOT NULL
     GROUP BY model, cost_currency
     ORDER BY model ASC, cost_currency ASC
-  `).all(range.startMs, range.endMs);
+  `).all(bindings, range.startMs, range.endMs);
   const costMap = new Map();
   for (const row of rows) {
     const model = stringFromRow(row, 'model') || 'unknown';
@@ -362,7 +416,7 @@ function getModelCostMap(db, range) {
   }
   return costMap;
 }
-function getSessionSummaries(db, range, limit, offset) {
+function getSessionSummaries({ db, table, bindings }, range, limit, offset) {
   const rows = db.prepare(`
     SELECT
       session_id,
@@ -373,22 +427,22 @@ function getSessionSummaries(db, range, limit, offset) {
       COALESCE(SUM(cache_creation_input_tokens), 0) AS cache_creation_input_tokens,
       SUM(total_nano_aiu) AS total_nano_aiu,
       COALESCE(SUM(total_tokens), 0) AS total_tokens
-    FROM token_usage_events
+    FROM ${table}
     WHERE created_at_ms >= ? AND created_at_ms < ?
     GROUP BY session_id
     ORDER BY total_tokens DESC, session_id ASC
     LIMIT ? OFFSET ?
-  `).all(range.startMs, range.endMs, limit, offset);
+  `).all(bindings, range.startMs, range.endMs, limit, offset);
   const sessionIds = rows.map((row) => stringFromRow(row, 'session_id'));
   const costRows = db.prepare(`
     SELECT session_id, cost_currency, COALESCE(SUM(total_cost_nanos), 0) AS total_cost_nanos
-    FROM token_usage_events
+    FROM ${table}
     WHERE created_at_ms >= ? AND created_at_ms < ?
       AND session_id IN (${sessionIds.map(() => '?').join(', ')})
       AND cost_currency IS NOT NULL AND total_cost_nanos IS NOT NULL
     GROUP BY session_id, cost_currency
     ORDER BY session_id ASC, cost_currency ASC
-  `).all(range.startMs, range.endMs, ...sessionIds);
+  `).all(bindings, range.startMs, range.endMs, ...sessionIds);
   const costMap = new Map();
   for (const row of costRows) {
     const cost = costFromRow(row);
@@ -402,14 +456,14 @@ function getSessionSummaries(db, range, limit, offset) {
     return { ...totalsFromRow(row, costMap.get(session_id) ?? []), session_id };
   });
 }
-function getModelTimingRows(db, range, hourly = false) {
+function getModelTimingRows({ db, table, bindings }, range, hourly = false) {
   const bucketOrLatency = hourly
     ? `CAST((last_usage_at_ms - :start) / ${HOUR_MS} AS INTEGER) AS hour`
     : 'AVG(first_token_ms) AS average_first_token_ms';
   const grouping = hourly ? 'model, hour' : 'model';
   return db.prepare(`
     WITH selected_requests AS (
-      SELECT DISTINCT request_id FROM token_usage_events
+      SELECT DISTINCT request_id FROM ${table}
       WHERE created_at_ms >= :start AND created_at_ms < :end AND request_id IS NOT NULL
     ), requests AS (
       SELECT e.request_id, MIN(e.model) AS model,
@@ -417,8 +471,8 @@ function getModelTimingRows(db, range, hourly = false) {
         MAX(e.created_at_ms) AS last_usage_at_ms,
         SUM(e.output_tokens) AS output_tokens,
         MAX(e.first_token_ms) AS first_token_ms,
-        MAX(e.duration_ms) AS duration_ms
-      FROM selected_requests r JOIN token_usage_events e USING (request_id)
+        MAX(${generationTime}) AS generation_ms
+      FROM selected_requests r JOIN ${table} e USING (request_id)
       GROUP BY e.request_id
       HAVING COUNT(DISTINCT e.model) = 1
         AND COUNT(e.first_token_ms) = COUNT(*)
@@ -430,19 +484,19 @@ function getModelTimingRows(db, range, hourly = false) {
         AND MIN(e.duration_ms) >= MAX(e.first_token_ms)
     )
     SELECT model, ${bucketOrLatency},
-      1000.0 * SUM(CASE WHEN duration_ms > first_token_ms AND output_tokens > 0 THEN output_tokens END)
-        / SUM(CASE WHEN duration_ms > first_token_ms AND output_tokens > 0 THEN duration_ms - first_token_ms END)
+      1000.0 * SUM(CASE WHEN generation_ms > 0 AND output_tokens > 0 THEN output_tokens END)
+        / SUM(CASE WHEN generation_ms > 0 AND output_tokens > 0 THEN generation_ms END)
         AS output_tokens_per_second
     FROM requests
     WHERE first_usage_at_ms >= :start AND last_usage_at_ms < :end
     GROUP BY ${grouping}
     ORDER BY ${grouping}
-  `).all({ ':start': range.startMs, ':end': range.endMs });
+  `).all({ ...bindings, ':start': range.startMs, ':end': range.endMs });
 }
-function getModelSummaries(db, range) {
-  const costMap = getModelCostMap(db, range);
-  const timings = new Map(getModelTimingRows(db, range).map((row) => [stringFromRow(row, 'model'), row]));
-  return getModelRows(db, range).map((row) => {
+function getModelSummaries(scope, range) {
+  const costMap = getModelCostMap(scope, range);
+  const timings = new Map(getModelTimingRows(scope, range).map((row) => [stringFromRow(row, 'model'), row]));
+  return getModelRows(scope, range).map((row) => {
     const model = stringFromRow(row, 'model') || 'unknown';
     return modelSummaryFromRow({ ...row, ...timings.get(model) }, costMap.get(model) ?? []);
   });
@@ -451,29 +505,74 @@ function parsePositiveInt(value, fallback) {
   const parsed = Number.parseInt(value ?? '', 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
-function getUsagePage(db, range, params, sessions) {
+
+function getTraces(db, range, params, admin) {
+  const page = Math.min(1_000_000, parsePositiveInt(params.get('page'), 1));
+  const pageSize = Math.min(100, parsePositiveInt(params.get('page_size'), 20));
+  const traceId = params.get('trace_id')?.trim();
+  const outcome = params.get('outcome');
+  const { where, bindings } = keyFilter(admin, params);
+  where.push('created_at_ms >= ?', 'created_at_ms < ?');
+  const args = [bindings, range.startMs, range.endMs];
+  if (traceId) {
+    if (!/^\w[\w.-]{0,63}$/.test(traceId)) throw invalid('Invalid trace ID');
+    where.push('trace_id = ?');
+    args.push(traceId);
+  }
+  if (['error', 'completed', 'cancelled'].includes(outcome)) {
+    where.push('outcome = ?');
+    args.push(outcome);
+  }
+  const from = `FROM request_traces WHERE ${where.join(' AND ')}`;
+  const total = db.prepare(`SELECT COUNT(*) AS total ${from}`).get(...args).total;
+  const models = admin ? 'requested_model, actual_model, provider_name' :
+    'NULL AS requested_model, NULL AS actual_model, NULL AS provider_name';
+  const items = db.prepare(`
+    SELECT request_id, trace_id, created_at_ms, ${models}, outcome, status,
+      duration_ms, first_token_ms, attempt_count ${from}
+    ORDER BY created_at_ms DESC, request_id DESC LIMIT ? OFFSET ?
+  `).all(...args, pageSize, (page - 1) * pageSize);
+  if (!admin && items.length) {
+    const requests = new Map(items.map(item => [item.request_id, item]));
+    const usage = db.prepare(`
+      SELECT request_id, model FROM token_usage_events
+      WHERE request_id IN (${items.map(() => '?').join(', ')})
+      GROUP BY request_id, model ORDER BY MIN(id)
+    `).all(...requests.keys());
+    for (const row of usage) {
+      const item = requests.get(row.request_id);
+      (item.usage_models ??= []).push(row.model);
+    }
+  }
+  return { items, total };
+}
+
+function getUsagePage(scope, range, params, sessions) {
+  const { db, table, bindings, admin } = scope;
   const page = parsePositiveInt(params.get('page'), 1);
   const pageSize = Math.min(100, parsePositiveInt(params.get('page_size'), 20));
   const total = db.prepare(`
     SELECT ${sessions ? 'COUNT(DISTINCT session_id)' : 'COUNT(*)'} AS total
-    FROM token_usage_events WHERE created_at_ms >= ? AND created_at_ms < ?
-  `).get(range.startMs, range.endMs).total;
+    FROM ${table} WHERE created_at_ms >= ? AND created_at_ms < ?
+  `).get(bindings, range.startMs, range.endMs).total;
   const offset = (page - 1) * pageSize;
   let items = [];
   if (offset < total) {
-    items = sessions ? getSessionSummaries(db, range, pageSize, offset) : db.prepare(`
-      SELECT id, created_at_ms, created_at_utc, trace_id, session_id, user_id, source,
+    items = sessions ? getSessionSummaries(scope, range, pageSize, offset) : db.prepare(`
+      SELECT id, created_at_ms, created_at_utc, trace_id, session_id, source,
+        ${admin ? 'user_id, upstream_credential' : "CASE WHEN source = 'copilot' THEN 'GitHub' ELSE user_id END AS user_id"},
+        root_session_id, api_key_id, api_key_name,
         endpoint, provider_name, model, input_tokens, output_tokens,
         cache_read_input_tokens, cache_creation_input_tokens, total_nano_aiu, total_tokens,
         cost_currency, total_cost_nanos, cost_source, request_id, first_token_ms,
-        duration_ms, request_outcome, user_agent,
-        (SELECT COUNT(*) FROM token_usage_events sibling
-          WHERE sibling.request_id = token_usage_events.request_id) AS usage_event_count
-      FROM token_usage_events
+        duration_ms, safeguard_duration_ms, ${generationTime} AS generation_ms, request_outcome, user_agent,
+        (SELECT COUNT(*) FROM ${table} sibling
+          WHERE sibling.request_id = event.request_id) AS usage_event_count
+      FROM ${table} event
       WHERE created_at_ms >= ? AND created_at_ms < ?
       ORDER BY created_at_ms DESC, id DESC
       LIMIT ? OFFSET ?
-    `).all(range.startMs, range.endMs, pageSize, offset).map(usageEventFromRow);
+    `).all(bindings, range.startMs, range.endMs, pageSize, offset).map(usageEventFromRow);
   }
   return { items, page, page_size: pageSize, total, total_pages: Math.max(1, Math.ceil(total / pageSize)) };
 }

@@ -1,187 +1,259 @@
-// Injected into the upstream dashboard's scope by usage-viewer.mjs.
-function formatModelTrendValue(value) {
-  return value === null ? '\u2014' : value.toLocaleString('en-US', {
-    maximumSignificantDigits: 6, useGrouping: false,
-  });
-}
+const total = Symbol('total');
+const height = 220, left = 48, top = 16, bottom = height - 34;
+const palette = [
+  'var(--color-chart-input)', 'var(--color-chart-output)',
+  'var(--color-chart-cache-read)', 'var(--color-chart-cache-write)',
+  'light-dark(#7c3aed, #a78bfa)', 'light-dark(#db2777, #f472b6)',
+  'light-dark(#dc2626, #f87171)', 'light-dark(#0d9488, #2dd4bf)',
+  'light-dark(#4f46e5, #818cf8)', 'light-dark(#65a30d, #a3e635)',
+  'light-dark(#c2410c, #fb923c)', 'light-dark(#a21caf, #e879f9)',
+];
+const formatter = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 6, useGrouping: false });
+const ticks = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 3, useGrouping: false });
+const format = value => value === null ? '—' : formatter.format(value);
+const labels = {
+  en: {
+    speed: 'Output speed (tokens/s)', cost: 'Cost (USD)', total: 'Total', all: 'All',
+    empty: 'No token usage', loading: 'Loading…', failed: 'Unable to load usage. Refresh to try again.',
+    isolated: 'Hourly speed is unavailable for isolated API keys.',
+  },
+  zh: {
+    speed: '输出速度 (tokens/s)', cost: '费用 (USD)', total: '总计', all: '全部',
+    empty: '暂无用量', loading: '加载中…', failed: '无法加载用量，请刷新重试。',
+    isolated: '按 API Key 隔离时无法查看全局小时速度。',
+  },
+};
 
-function modelTrendColor(model) {
-  const palette = ['blue', 'green', 'aqua', 'yellow', 'purple', 'orange', 'red', 'gray'];
+function modelColor(colors, model) {
+  if (colors.has(model)) return colors.get(model);
   let hash = 2166136261;
   for (const char of model) hash = Math.imul(hash ^ char.codePointAt(0), 16777619) >>> 0;
-  return `var(--color-${palette[hash % palette.length]}-accent)`;
+  const used = new Set(colors.values());
+  let color = palette[hash % 4];
+  if (used.has(color)) color = palette.find(value => !used.has(value));
+  if (!color) {
+    const hue = (colors.size * 137.508) % 360;
+    color = `light-dark(hsl(${hue} 68% 40%), hsl(${hue} 75% 68%))`;
+  }
+  colors.set(model, color);
+  return color;
 }
 
-function handleModelDailyTrendClick(event) {
-  if (!(event.target instanceof Element)) return;
-  for (const key of ['output-speed', 'cost']) {
-    const selection = modelDailyTrendState[key];
-    const all = event.target.closest(`[data-${key}-all]`);
-    const total = event.target.closest(`[data-${key}-total]`);
-    const metric = event.target.closest(`[data-${key}-metric]`);
-    const day = event.target.closest(`[data-${key}-day]`);
-    if (all) selection.metric = null;
-    else if (total) selection.metric = totalTrendMetric;
-    else if (metric) selection.metric = metric.getAttribute(`data-${key}-metric`);
-    else if (day) selection.day = day.getAttribute(`data-${key}-day`);
-    else continue;
-    render();
-    return;
-  }
+function usd(row) {
+  const cost = row?.costs?.find(item => item.currency === 'USD');
+  if (Number.isFinite(cost?.amount)) return cost.amount;
+  return Number.isFinite(cost?.total_cost_nanos) ? cost.total_cost_nanos / 1e9 : null;
 }
 
-function renderModelDailyTrend(dailySummary, error, { key, title, valueOf, includeTotal = false, hourly = false }) {
-  if (state.tokenUsagePeriod === 'today' && !hourly) return '';
-  const loading = hourly ? state.isTokenUsageHourlyLoading : state.isTokenUsageLoading;
-  const days = hourly
-    ? (dailySummary?.hours || []).map((hour) => ({ ...hour, date: String(hour.start_ms) }))
-    : dailySummary?.days || [];
-  const formatBucket = hourly ? (day) => day.hour : (day) => formatChartDate(day.date);
-  const rows = days.map((day) => new Map((day.byModel || []).map((row) => [row.model, row])));
-  const models = [...new Set([
-    ...(dailySummary?.byModel || []).map((row) => row.model),
-    ...rows.flatMap((day) => [...day.keys()]),
-  ])].filter((model) => typeof model === 'string').sort();
-  const selection = modelDailyTrendState[key];
-  const readValue = (row) => {
-    const value = valueOf(row);
-    return typeof value === 'number' && Number.isFinite(value) ? value : null;
-  };
-  const series = models.map((model) => ({
-    id: model, label: model, color: modelTrendColor(model), values: rows.map((day) => readValue(day.get(model))),
-  }));
-  if (includeTotal) series.unshift({
-    id: totalTrendMetric, label: 'Total', color: 'var(--color-fg-lightest)',
-    values: days.map((day) => readValue(day.totals)),
-  });
-  if (dailySummary && !error) {
-    if (!series.some(({ id }) => id === selection.metric)) selection.metric = null;
-    if (!days.some((day) => day.date === selection.day)) selection.day = null;
-  }
-  const visible = selection.metric === null ? series : series.filter(({ id }) => id === selection.metric);
-  const buttons = [{ id: null, label: 'All', color: 'var(--color-fg-lightest)' }, ...series].map(({ id, label, color }) => {
-    const active = selection.metric === id;
-    const attribute = id === null ? `data-${key}-all` : id === totalTrendMetric ? `data-${key}-total` : `data-${key}-metric="${escapeHtml(id)}"`;
-    return `<button type="button" ${attribute}
-      aria-pressed="${active}" class="pill-button inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold max-w-full text-left"
-      style="background-color: ${active ? 'rgba(37, 99, 235, 0.1)' : 'var(--color-bg)'}; border-color: ${active ? 'rgba(37, 99, 235, 0.28)' : 'var(--color-bg-light-2)'}; color: ${active ? 'var(--color-blue)' : 'var(--color-fg-medium)'};">
-      <span class="h-2 w-2 rounded-full shrink-0" style="background-color: ${color};"></span>
-      <span style="overflow-wrap:anywhere;min-width:0">${escapeHtml(label)}</span>
-    </button>`;
-  }).join('');
-
-  let body;
-  if (error) body = `<div class="p-4">${renderError(error, hourly ? 'Hourly model trend failed' : 'Daily model trend failed')}</div>`;
-  else if (loading && !dailySummary) {
-    body = '<div class="p-4 min-h-[14rem] text-sm animate-pulse" style="color: var(--color-gray);">Loading...</div>';
-  } else if (!days.length || (!hourly && !models.length && !series.some(({ values }) => values.some((value) => value !== null)))) {
-    body = renderEmptyState(`No ${hourly ? 'hourly' : 'daily'} model data for the selected period.`);
-  } else {
-    body = renderModelDailyTrendChart(days, series, visible, selection.day, key, formatBucket, loading);
-  }
-  return `<section data-${key}-panel class="mt-3 grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_304px] gap-3">
-    <div class="panel min-w-0">
-      <div class="panel-header"><div>
-        <p id="${key}-title" class="panel-title">${title}</p>
-        <p class="panel-meta">${escapeHtml(renderTokenUsageRangeText(state.tokenUsagePeriod, dailySummary?.range || null))}</p>
-      </div></div>
-      ${body}
-    </div>
-    <aside class="panel min-w-0">
-      <div class="panel-header"><div><p class="panel-title">Filters</p><p class="panel-meta">Applied to the trend chart</p></div></div>
-      <div class="p-4 space-y-4"><div><div class="field-label">Metric</div>
-        <div class="flex flex-wrap gap-2">${buttons}</div>
-      </div></div>
-    </aside>
-  </section>`;
-}
-
-function renderModelDailyTrendChart(days, series, visible, selectedDay, key, formatBucket, loading) {
-  const width = 720, height = 220;
-  const padding = { bottom: 34, left: 58, right: 16, top: 16 };
-  const plotWidth = width - padding.left - padding.right;
-  const plotHeight = height - padding.top - padding.bottom;
-  let maximum = 0;
-  let latestIndex = days.length - 1;
-  for (let index = 0; index < days.length; index += 1) {
-    for (const { values } of visible) {
-      if (values[index] === null) continue;
-      maximum = Math.max(maximum, values[index]);
-      latestIndex = index;
+function buildSeries(summary, hourly, cost, colors, text) {
+  const buckets = (hourly ? summary?.hours : summary?.days) ?? [];
+  const dates = buckets.map(bucket => hourly ? String(bucket.start_ms) : bucket.date);
+  const labels = buckets.map(bucket => hourly ? bucket.hour : bucket.date.split('-').slice(1).join('/'));
+  const models = new Set((summary?.byModel ?? []).map(row => row.model));
+  const rows = buckets.map(bucket => {
+    const values = new Map();
+    for (const row of bucket.byModel ?? []) {
+      models.add(row.model);
+      const value = cost ? usd(row) : row.output_tokens_per_second;
+      if (Number.isFinite(value)) values.set(row.model, value);
     }
+    return values;
+  });
+  const series = [...models].filter(model => typeof model === 'string').sort().map(model => ({
+    id: model, label: model, color: modelColor(colors, model), values: rows.map(row => row.get(model) ?? null),
+  }));
+  if (cost) series.unshift({
+    id: total, label: text.total, color: 'var(--color-ink)', values: buckets.map(bucket => usd(bucket.totals)),
+  });
+  const empty = !dates.length || (!hourly && !models.size && !series.some(line => line.values.some(v => v !== null)));
+  return { series, labels, dates, empty };
+}
+
+export function createTrendChart(document, metric, colors = new Map()) {
+  const cost = metric === 'cost';
+  const attr = name => `data-${metric}-${name}`;
+  function html(tag, className, content) {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (content !== undefined) node.textContent = content;
+    return node;
   }
-  const selectedIndex = days.findIndex((day) => day.date === selectedDay);
-  const activeIndex = selectedIndex >= 0 ? selectedIndex : latestIndex;
-  const activeDay = days[activeIndex];
-  const ceiling = maximum || 1;
-  const x = (index) => days.length === 1 ? padding.left + plotWidth / 2 : padding.left + index / (days.length - 1) * plotWidth;
-  const y = (value) => padding.top + plotHeight - Math.max(0, value) / ceiling * plotHeight;
-  const grid = Array.from({ length: 5 }, (_, index) => {
-    const value = ceiling * (index / 4);
-    const formatted = formatModelTrendValue(value);
-    const label = formatted.length > 7 ? value.toExponential(2) : formatted;
-    return `<line x1="${padding.left}" x2="${width - padding.right}" y1="${y(value)}" y2="${y(value)}" stroke="var(--color-bg-light-2)" stroke-width="1" />
-      <text x="${padding.left - 8}" y="${y(value) + 4}" text-anchor="end" font-size="11" fill="var(--color-gray-accent)">${label}</text>`;
-  }).join('');
-  const labelEvery = Math.max(1, Math.ceil(days.length / 6));
-  const labels = days.map((day, index) => index % labelEvery && index !== days.length - 1 ? '' :
-    `<text x="${x(index)}" y="${height - 10}" text-anchor="middle" font-size="11" fill="var(--color-gray-accent)">${escapeHtml(formatBucket(day))}</text>`).join('');
-  const lines = visible.map(({ id, color, values }) => {
-    let connected = false;
-    const path = values.map((value, index) => {
-      if (value === null) { connected = false; return ''; }
-      const command = connected ? 'L' : 'M';
-      connected = true;
-      return `${command}${x(index)},${y(value)}`;
-    }).join(' ');
-    const dots = values.map((value, index) => value === null ? '' :
-      `<circle cx="${x(index)}" cy="${y(value)}" r="2.5" fill="${color}" />`).join('');
-    const attribute = id === totalTrendMetric ? `data-${key}-total-series` : `data-${key}-model="${escapeHtml(id)}"`;
-    return `<g ${attribute}><path d="${path}" fill="none" stroke="${color}" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.25" />${dots}</g>`;
-  }).join('');
-  const marker = `<line data-${key}-active-day="${escapeHtml(activeDay.date)}" x1="${x(activeIndex)}" x2="${x(activeIndex)}"
-    y1="${padding.top}" y2="${padding.top + plotHeight}" stroke="var(--color-bg-light-4)" stroke-dasharray="4 4" stroke-width="1" />`;
-  const hitWidth = days.length === 1 ? plotWidth : plotWidth / (days.length - 1);
-  const hover = days.map((day, index) => {
-    const start = Math.max(padding.left, x(index) - hitWidth / 2);
-    const end = Math.min(width - padding.right, x(index) + hitWidth / 2);
-    const tooltip = [formatBucket(day), ...visible.map(({ label, values }) =>
-      `${label}: ${formatModelTrendValue(values[index])}`)].join('\n');
-    return `<rect data-${key}-day="${escapeHtml(day.date)}" x="${start}" y="${padding.top}" width="${end - start}" height="${plotHeight}" fill="transparent" style="cursor: pointer;"><title>${escapeHtml(tooltip)}</title></rect>`;
-  }).join('');
-  const legend = series.map(({ label, color }) => `<span class="inline-flex items-center gap-1.5 text-xs font-medium max-w-full" style="color: var(--color-gray);">
-    <span class="h-2 w-2 rounded-full shrink-0" style="background-color: ${color};"></span>
-    <span style="overflow-wrap:anywhere;min-width:0">${escapeHtml(label)}</span></span>`).join('');
-  const activeValues = visible.map(({ label, values }) =>
-    `<span style="overflow-wrap:anywhere;min-width:0">${escapeHtml(label)}: ${formatModelTrendValue(values[activeIndex])}</span>`).join('');
-  return `<div class="p-4 ${loading ? 'opacity-60' : ''}">
-    <svg data-${key}-chart class="w-full h-56" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="${key}-title">
-      ${grid}${labels}${marker}${lines}${hover}
-    </svg>
-    <div data-${key}-legend class="mt-2 flex flex-wrap gap-5">${legend}</div>
-    <div data-${key}-values class="mt-2 flex flex-wrap gap-3 px-3 py-2 text-xs" style="background-color: var(--color-bg-soft); color: var(--color-fg-dark);">
-      <span class="font-semibold" style="color: var(--color-fg-lightest);">${escapeHtml(formatBucket(activeDay))}</span>${activeValues}
-    </div>
-  </div>`;
-}
+  function svg(tag, attributes, content) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+    if (content !== undefined) node.textContent = content;
+    return node;
+  }
 
-function renderOutputSpeedTrend(dailySummary, error) {
-  return renderModelDailyTrend(dailySummary, error, {
-    key: 'output-speed', title: 'Output speed (tokens/s)',
-    hourly: state.tokenUsagePeriod === 'today',
-    valueOf: (row) => row?.output_tokens_per_second,
+  const panel = html('div', 'mt-3 overflow-hidden rounded-lg border border-line-soft');
+  panel.setAttribute(attr('panel'), '');
+  const header = html('div', 'flex items-center bg-sunken px-2.5 py-1.5');
+  const title = html('span', 'text-[13px] font-semibold text-ink-soft');
+  title.id = metric + '-title';
+  header.append(title);
+  const body = html('div', 'min-h-64 px-2.5 py-2');
+  const chart = html('div', '');
+  const legend = html('div', 'mt-1 flex flex-wrap gap-2');
+  legend.setAttribute(attr('legend'), '');
+  const values = html('div', 'mt-2 flex flex-wrap gap-2 rounded-md bg-sunken px-2.5 py-2 text-[13px] text-ink-soft');
+  values.setAttribute(attr('values'), '');
+  panel.append(header, body);
+
+  let width = 720;
+  let model = null;
+  let date = null;
+  let data;
+  let text;
+
+  function plot() {
+    const right = width - 16;
+    const visible = data.series.filter(line => model === null || line.id === model);
+    let latest = data.dates.length - 1;
+    let max = 0;
+    for (let index = 0; index < data.dates.length; index++) {
+      for (const line of visible) {
+        const value = line.values[index];
+        if (value === null) continue;
+        latest = index;
+        max = Math.max(max, value);
+      }
+    }
+    const ceiling = max || 1;
+    const step = (right - left) / Math.max(1, data.dates.length - 1);
+    const x = index => data.dates.length === 1 ? (right + left) / 2 : left + step * index;
+    const y = value => bottom - Math.max(0, value) / ceiling * (bottom - top);
+    const graph = svg('svg', {
+      [attr('chart')]: '', class: 'h-56 w-full', viewBox: `0 0 ${width} ${height}`,
+      role: 'img', 'aria-labelledby': title.id,
+    });
+    const tick = { 'font-size': 11, fill: 'var(--color-ink-faint)', 'font-variant-numeric': 'tabular-nums' };
+    for (const ratio of [0, 0.25, 0.5, 0.75, 1]) {
+      const value = ceiling * ratio;
+      const label = ticks.format(value);
+      graph.append(svg('line', { x1: left, x2: right, y1: y(value), y2: y(value), stroke: 'var(--color-line)' }),
+        svg('text', { ...tick, x: left - 8, y: y(value) + 4, 'text-anchor': 'end' },
+          label.length > 6 ? value.toExponential(1) : label));
+    }
+    const labelCount = Math.max(2, Math.min(6, Math.floor((right - left) / 60)));
+    const interval = Math.max(1, Math.ceil(data.dates.length / labelCount));
+    data.labels.forEach((label, index) => {
+      const remaining = data.dates.length - 1 - index;
+      if (remaining && (index % interval || remaining < interval / 2)) return;
+      graph.append(svg('text', { ...tick, x: x(index), y: height - 10, 'text-anchor': 'middle' }, label));
+    });
+    const marker = svg('line', { y1: top, y2: bottom, stroke: 'var(--color-line)', 'stroke-dasharray': '4 4' });
+    graph.append(marker);
+    for (const line of visible) {
+      const group = svg('g', line.id === total ? { 'data-cost-total-series': '' } : { [attr('model')]: line.id });
+      let path = '';
+      line.values.forEach((value, index) => {
+        if (value === null) return;
+        const command = index && line.values[index - 1] !== null ? 'L' : 'M';
+        path += `${command}${x(index)},${y(value)} `;
+        group.append(svg('circle', { cx: x(index), cy: y(value), r: 2.5, fill: line.color }));
+      });
+      group.prepend(svg('path', {
+        d: path, fill: 'none', stroke: line.color, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-width': 2.25,
+      }));
+      graph.append(group);
+    }
+
+    const readings = index => visible.map(line => `${line.label}: ${format(line.values[index])}`);
+    function show(index) {
+      marker.setAttribute('x1', x(index));
+      marker.setAttribute('x2', x(index));
+      marker.setAttribute(attr('active-day'), data.dates[index]);
+      values.replaceChildren(html('span', 'font-semibold text-ink', data.labels[index]));
+      for (const reading of readings(index)) {
+        const span = html('span', '', reading);
+        span.style.overflowWrap = 'anywhere';
+        values.append(span);
+      }
+    }
+    data.dates.forEach((day, index) => {
+      const start = Math.max(left, x(index) - step / 2);
+      const end = Math.min(right, x(index) + step / 2);
+      const tooltip = [data.labels[index], ...readings(index)].join('\n');
+      const target = svg('rect', {
+        [attr('day')]: day, x: start, y: top, width: end - start, height: bottom - top,
+        class: 'cursor-pointer', fill: 'transparent', tabindex: 0, 'aria-label': tooltip,
+      });
+      const select = () => { date = day; show(index); };
+      for (const event of ['click', 'focus', 'mouseenter']) target.addEventListener(event, select);
+      target.append(svg('title', {}, tooltip));
+      graph.append(target);
+    });
+    const index = data.dates.indexOf(date);
+    show(index >= 0 ? index : latest);
+    chart.replaceChildren(graph, legend, values);
+  }
+
+  function filters() {
+    legend.replaceChildren();
+    for (const line of [{ id: null, label: text.all }, ...data.series]) {
+      const button = html('button', 'inline-flex max-w-full items-center gap-1.5 rounded-md border border-line px-2 py-1 text-[13px]');
+      button.type = 'button';
+      if (line.id === null) button.setAttribute(attr('all'), '');
+      else if (line.id === total) button.setAttribute('data-cost-total', '');
+      else button.setAttribute(attr('metric'), line.id);
+      if (line.color) {
+        const dot = html('span', 'h-2 w-2 shrink-0 rounded-full');
+        dot.style.backgroundColor = line.color;
+        button.append(dot);
+      }
+      const name = html('span', '', line.label);
+      name.style.overflowWrap = 'anywhere';
+      button.append(name);
+      button.addEventListener('click', () => {
+        model = line.id;
+        highlight();
+        plot();
+      });
+      legend.append(button);
+    }
+    highlight();
+  }
+
+  function highlight() {
+    const selected = data.series.findIndex(line => line.id === model) + 1;
+    Array.from(legend.children).forEach((button, index) => {
+      const active = index === selected;
+      button.setAttribute('aria-pressed', String(active));
+      for (const name of ['bg-sunken', 'font-semibold', 'text-ink']) button.classList.toggle(name, active);
+      for (const name of ['bg-surface', 'text-ink-soft', 'hover:bg-sunken']) button.classList.toggle(name, !active);
+    });
+  }
+
+  function update({ summary, error, loading = false, hourly = false }) {
+    text = document.documentElement.lang.startsWith('zh') ? labels.zh : labels.en;
+    title.textContent = cost ? text.cost : text.speed;
+    if (error || (loading && !summary)) {
+      const status = html('div', error ? 'text-red-600 dark:text-red-400' : 'text-ink-faint',
+        error ? text[error] ?? text.failed : text.loading);
+      status.setAttribute('role', error ? 'alert' : 'status');
+      body.replaceChildren(status);
+      return;
+    }
+    data = buildSeries(summary, hourly, cost, colors, text);
+    if (!data.series.some(line => line.id === model)) model = null;
+    if (!data.dates.includes(date)) date = null;
+    if (data.empty) {
+      body.replaceChildren(html('div', 'text-ink-faint', text.empty));
+      return;
+    }
+    chart.classList.toggle('opacity-60', loading);
+    filters();
+    plot();
+    body.replaceChildren(chart);
+  }
+
+  const Observer = document.defaultView.ResizeObserver;
+  const observer = Observer && new Observer(([entry]) => {
+    const next = Math.max(240, Math.min(720, Math.floor(entry.contentRect.width)));
+    if (width === next) return;
+    width = next;
+    if (body.contains(chart)) plot();
   });
+  observer?.observe(body);
+  return { panel, update, dispose: () => observer?.disconnect() };
 }
-
-function renderCostTrend(dailySummary, error) {
-  return renderModelDailyTrend(dailySummary, error, {
-    key: 'cost', title: 'Cost (USD)', includeTotal: true,
-    valueOf: (row) => getCostAmount(row?.costs?.find((cost) => cost.currency === 'USD')),
-  });
-}
-
-export const usageTrendScript = `const totalTrendMetric = Symbol('total');
-const modelDailyTrendState = {
-  'output-speed': { metric: null, day: null }, cost: { metric: null, day: null },
-};\n` + [formatModelTrendValue, modelTrendColor, handleModelDailyTrendClick, renderModelDailyTrend,
-  renderModelDailyTrendChart, renderOutputSpeedTrend, renderCostTrend].map(String).join('\n');
