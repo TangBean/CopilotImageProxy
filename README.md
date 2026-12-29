@@ -10,7 +10,7 @@ Codex → 图片代理 127.0.0.1:4142 → 受管 copilot-api 127.0.0.1:4141 → 
 
 ## 安装与前台运行
 
-需要 Node.js 22.16 或更新版本、npm，以及 Windows 自带的 .NET Framework C# 编译器。首次启动自动构建本项目的 Job supervisor，后续复用构建缓存；不需要 NuGet 或额外的 .NET SDK。
+代理本身要求 Node.js 22.16 或更新版本。启动时使用的 Node.js 还需满足上游最新版的版本要求，可运行 `npm view @jeffreycao/copilot-api@latest engines.node` 查看。构建使用 npm 和 Windows 自带的 .NET Framework C# 编译器。首次启动自动构建本项目的 Job supervisor，后续复用构建缓存。
 
 ```powershell
 Set-Location 'D:\Codes\Github\CopilotImageProxy'
@@ -164,7 +164,9 @@ Session 明细和事件明细按 `session_id` 显示 Codex 标题，悬停可查
 
 代理在 Console HTML 的 `<head>` 中加入独立的异步模块 `/__cip/usage-viewer-client.mjs`。上游 JavaScript、样式、图标和内容安全策略沿用原版。扩展模块加载失败时原生控制台仍能启动。图表单独加载，图表故障时仍可使用周期选择和会话标题。
 
-扩展在浏览器中观察当前页面对应的同源用量 GET 请求，从响应副本读取数据。只读页使用 `/token-usage`，管理页使用 `/admin/token-usage`。周期选择器按选项值识别，图表放在用量明细前，可以通过明细区 ID 或标签页结构定位。上游改变接口或移除这些控件时，相关扩展可能暂时不可用。切换 Key 或筛选范围会取消旧的扩展请求。相对日和小时查询遇到无法识别或重复的筛选参数时返回 400，避免误报全局统计。
+扩展在浏览器中观察当前页面对应的同源用量 GET 请求，从响应副本读取数据。只读页使用 `/token-usage`，管理页使用 `/admin/token-usage`。周期选择器按选项值识别，图表放在用量明细前，可以通过明细区 ID 或标签页结构定位。上游改变接口或移除这些控件时，相关扩展可能暂时不可用。切换 Key 或筛选范围会取消旧的扩展请求。
+
+管理页按上游凭据筛选时，`upstream_provider` 和 `upstream_credential` 必须同时提供且都有值。相对日和小时查询遇到凭据组合不完整、无法识别或重复的筛选参数时返回 400，避免误报全局统计。
 
 会话标题、相对日和小时接口先携带当前请求的凭据向相应的上游普通或管理接口查询一条 Today 记录，确认可访问范围。追踪列表单独通过上游追踪接口验证，并沿用只读字段限制。上游拒绝认证时沿用其错误响应。启用按 API Key 隔离时，普通 Key 的本地数据扩展返回 403，原生周期的日趋势仍取该 Key 的用量。
 

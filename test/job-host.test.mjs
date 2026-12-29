@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { buildSupervisor } from '../scripts/build-supervisor.mjs';
+import { controlRequest, pipePath } from '../src/control.mjs';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const timeout = 15_000;
@@ -28,24 +29,6 @@ async function until(check, description, milliseconds = 7000) {
     await delay(30);
   }
   throw new Error(`Timed out: ${description}`);
-}
-
-async function control(pipe, token, verb = 'ping', argument) {
-  return new Promise((resolveResult, reject) => {
-    const client = net.connect(`\\\\.\\pipe\\${pipe}`);
-    let text = '';
-    client.setTimeout(3000, () => client.destroy(new Error('Control pipe timeout')));
-    client.once('connect', () => client.write(`${verb} ${token}${argument === undefined ? '' : ` ${argument}`}\n`));
-    client.on('data', (chunk) => {
-      text += chunk;
-      if (text.includes('\n')) {
-        try { resolveResult(JSON.parse(text.split('\n')[0])); } catch (error) { reject(error); }
-        client.destroy();
-      }
-    });
-    client.on('error', reject);
-    client.once('end', () => { if (!text.includes('\n')) reject(new Error('No control response')); });
-  });
 }
 
 const fixture = `
@@ -102,22 +85,40 @@ async function launch(t, options = {}) {
     return rows.length === 3;
   }, 'three fixture generations started');
   assert.equal(new Set(rows.map((row) => row.pid)).size, 3);
-  return { host, rows, pipe, token, exit, logs: () => ({ stderr, stdout }) };
+  const control = (command = 'ping', argument) => controlRequest(pipe, command, token, argument);
+  return { host, rows, pipe, token, exit, control, logs: () => ({ stderr, stdout }) };
 }
 
 test('JobHost authenticates its pipe and preserves child environment and stdio', { timeout, skip: !supported }, async (t) => {
   const env = await launch(t);
-  const ping = await control(env.pipe, env.token);
+  const ping = await env.control();
   assert.equal(ping.ok, true);
   assert.equal(ping.pid, env.host.pid);
   assert.equal(ping.childPid, env.rows.find((row) => row.role === 'managed').pid);
   assert.equal(ping.parentPid, process.pid);
   assert.match(ping.startTimeUtcTicks, /^\d+$/);
   assert.ok(env.rows.every((row) => row.hostPid === String(env.host.pid) && row.specMarker === 'job-host-test'));
-  const denied = await control(env.pipe, 'invalid-token', 'stop');
+  const denied = await controlRequest(env.pipe, 'stop', 'invalid-token');
   assert.equal(denied.ok, false);
   assert.ok(alive(env.host.pid));
   assert.ok(!JSON.stringify(env.logs()).includes(env.token));
+});
+
+test('JobHost keeps the pipe available across overlapping and consecutive commands', { timeout, skip: !supported }, async t => {
+  const env = await launch(t);
+  const first = net.connect(pipePath(env.pipe));
+  t.after(() => first.destroy());
+  await once(first, 'connect');
+  first.write('ping ');
+  const second = net.connect(pipePath(env.pipe));
+  t.after(() => second.destroy());
+  await once(second, 'connect');
+  first.write(env.token + '\n');
+  const [reply] = await once(first, 'data');
+  assert.equal(JSON.parse(reply).pid, env.host.pid);
+  first.destroy();
+  second.destroy();
+  for (let i = 0; i < 32; i++) assert.equal((await env.control()).pid, env.host.pid);
 });
 
 test('normal managed process exit propagates its exit code and cleans all descendants', { timeout, skip: !supported }, async (t) => {
@@ -160,7 +161,7 @@ test('outer parent death closes the job and terminates all managed descendants',
 
 test('authenticated stop acknowledges and terminates the complete job', { timeout, skip: !supported }, async (t) => {
   const env = await launch(t);
-  assert.deepEqual(await control(env.pipe, env.token, 'stop'), { ok: true });
+  assert.deepEqual(await env.control('stop'), { ok: true });
   assert.equal((await env.exit).code, 0);
   await until(() => env.rows.every((row) => !alive(row.pid)), 'descendants exited after stop');
 });
@@ -168,7 +169,7 @@ test('authenticated stop acknowledges and terminates the complete job', { timeou
 test('owns-port validates IPv4 and IPv6 descendants and rejects external or mixed owners', { timeout, skip: !supported }, async (t) => {
   const env = await launch(t);
   for (const row of env.rows) {
-    const result = await control(env.pipe, env.token, 'owns-port', row.port);
+    const result = await env.control('owns-port', row.port);
     assert.equal(result.ok, true);
     assert.equal(result.owned, true, row.role);
     assert.ok(result.pids.includes(row.pid));
@@ -176,18 +177,18 @@ test('owns-port validates IPv4 and IPv6 descendants and rejects external or mixe
   const outside = net.createServer();
   outside.listen(0, '127.0.0.1'); await once(outside, 'listening');
   t.after(() => new Promise((resolveClose) => outside.close(resolveClose)));
-  const external = await control(env.pipe, env.token, 'owns-port', outside.address().port);
+  const external = await env.control('owns-port', outside.address().port);
   assert.equal(external.owned, false);
   assert.ok(external.pids.includes(process.pid));
   const unused = net.createServer();
   unused.listen(0, '127.0.0.1'); await once(unused, 'listening');
   const unusedPort = unused.address().port; await new Promise((resolveClose) => unused.close(resolveClose));
-  assert.deepEqual(await control(env.pipe, env.token, 'owns-port', unusedPort), { ok: true, owned: false, pids: [] });
+  assert.deepEqual(await env.control('owns-port', unusedPort), { ok: true, owned: false, pids: [] });
   const managed = env.rows.find((row) => row.role === 'managed');
   const mixed = net.createServer();
   mixed.listen(managed.port, '127.0.0.2'); await once(mixed, 'listening');
   t.after(() => new Promise((resolveClose) => mixed.close(resolveClose)));
-  const result = await control(env.pipe, env.token, 'owns-port', managed.port);
+  const result = await env.control('owns-port', managed.port);
   assert.equal(result.owned, false);
   assert.ok(result.pids.includes(managed.pid) && result.pids.includes(process.pid));
 });

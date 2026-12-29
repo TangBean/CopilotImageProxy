@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { LOG_LEVELS } from './logging.mjs';
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -63,15 +64,22 @@ export function validateConfig(overrides = {}, { managedUpstream = false, skipUp
   return Object.freeze(config);
 }
 
-export function loadConfig(path, { allowMissing = false, managedStart = false } = {}) {
+export function loadConfigSnapshot(path, { allowMissing = false, managedStart = false } = {}) {
   let contents;
-  try { contents = readFileSync(path, 'utf8'); }
+  try { contents = readFileSync(path); }
   catch (error) {
-    if (error.code === 'ENOENT' && allowMissing) return validateConfig({}, { skipUpstream: managedStart });
-    throw new Error('Cannot read the configuration file.');
+    if (error.code !== 'ENOENT' || !allowMissing) throw new Error('Cannot read the configuration file.');
+    contents = Buffer.from('{}');
   }
   let parsed;
-  try { parsed = JSON.parse(contents.replace(/^\uFEFF/, '')); }
+  try { parsed = JSON.parse(contents.toString('utf8').replace(/^\uFEFF/, '')); }
   catch { throw new Error('Configuration contains invalid JSON.'); }
-  return validateConfig(parsed, { skipUpstream: managedStart });
+  return {
+    config: validateConfig(parsed, { skipUpstream: managedStart }),
+    configSha256: createHash('sha256').update(contents).digest('hex').toUpperCase(),
+  };
+}
+
+export function loadConfig(path, options) {
+  return loadConfigSnapshot(path, options).config;
 }

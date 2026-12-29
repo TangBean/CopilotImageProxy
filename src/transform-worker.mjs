@@ -1,6 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { createImageProcessor } from './images.mjs';
-import { transferableBody } from './body-transformer.mjs';
+import { BodyTransformError, transferableBody, transformImageBody } from './image-body.mjs';
 
 const processor = createImageProcessor(workerData.imageConfig);
 const requests = new Map();
@@ -17,26 +17,15 @@ async function transform(id, bytes) {
   const controller = new AbortController();
   requests.set(id, controller);
   try {
-    const input = Buffer.from(bytes);
-    let payload;
-    try { payload = JSON.parse(input.toString('utf8')); }
-    catch {
-      parentPort.postMessage({ type: 'error', id, code: 'proxy_invalid_json' });
-      return;
-    }
-    const result = await processor.transformPayload(payload, { signal: controller.signal });
-    if (controller.signal.aborted) {
-      parentPort.postMessage({ type: 'cancelled', id });
-      return;
-    }
-    const output = result.stats.transformed > 0 ? Buffer.from(JSON.stringify(result.payload), 'utf8') : input;
-    const transfer = transferableBody(output);
+    const result = await transformImageBody(processor, Buffer.from(bytes), controller.signal);
+    const transfer = transferableBody(result.body);
     parentPort.postMessage({ type: 'result', id, bytes: transfer.bytes,
       stats: { ...result.stats, workerOutputCopiedBytes: transfer.copiedBytes } }, [transfer.bytes]);
-  } catch {
+  } catch (error) {
+    const code = error instanceof BodyTransformError ? error.code : 'proxy_image_worker_failed';
     parentPort.postMessage(controller.signal.aborted
       ? { type: 'cancelled', id }
-      : { type: 'error', id, code: 'proxy_image_worker_failed' });
+      : { type: 'error', id, code });
   } finally {
     requests.delete(id);
   }

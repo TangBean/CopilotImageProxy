@@ -1,18 +1,17 @@
 import { renameSync } from 'node:fs';
-import { readFile, writeFile, mkdir, unlink, open, lstat } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, unlink, lstat } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import net from 'node:net';
 import http from 'node:http';
-import { loadConfig, validateConfig } from './config.mjs';
-import { classifyCopilotArgs, parseApiHomeOption, resolveBinding, resolveLatestPackage } from './upstream.mjs';
+import { classifyCopilotArgs, parseApiHomeOption, prependPath, resolveLatestPackage } from './upstream.mjs';
 import { resolveUsageDatabasePath } from './usage-db-path.mjs';
-import { controlRequest, pipePath } from './control.mjs';
+import { controlRequest, listenForProject, processAlive } from './control.mjs';
 import { VERSION } from './version.mjs';
-import { launchContextDigest } from './launch-context.mjs';
+import { loadLaunchContext } from './launch-context.mjs';
 import { createLogger } from './logging.mjs';
 
 const spec = JSON.parse(process.env.CIP_RUN_SPEC || 'null');
@@ -25,21 +24,18 @@ if (!spec || !jobPipe || !token || !Number.isInteger(managerPid) || managerPid <
 }
 let log = createLogger();
 const mode = classifyCopilotArgs(spec.argv);
-let server, appControl, child, lockHandle, statePath, lockPath, state;
+let server, appControl, statePath, state;
 let stateWrite;
 let stopping = false;
 const aborter = new AbortController();
-const appPipe = jobPipe + '-app';
 
 async function releaseState() {
   if (stateWrite) await stateWrite.catch(() => {});
-  if (statePath) {
-    try { const current = JSON.parse(await readFile(statePath, 'utf8')); if (current.runId === spec.runId) await unlink(statePath); } catch {}
-  }
-  if (lockHandle) {
-    await lockHandle.close(); lockHandle = null;
-    try { const current = JSON.parse(await readFile(lockPath, 'utf8')); if (current.runId === spec.runId) await unlink(lockPath); } catch {}
-  }
+  if (!statePath) return;
+  try {
+    const current = JSON.parse(await readFile(statePath, 'utf8'));
+    if (current.runId === spec.runId) await unlink(statePath);
+  } catch { /* The external stop script can also remove the state. */ }
 }
 
 async function shutdown(code = 0) {
@@ -47,11 +43,11 @@ async function shutdown(code = 0) {
   aborter.abort();
   if (mode.managed) log({ event: 'stopping' });
   if (server) {
-    await Promise.race([new Promise((r) => server.close(r)), new Promise((r) => setTimeout(r, 3000))]);
+    await Promise.race([new Promise((r) => server.close(r)), delay(3000)]);
     server.closeAllConnections();
   }
-  appControl?.close();
   await releaseState();
+  if (appControl?.listening) appControl.close();
   process.exit(code); // JobHost observes this exit and terminates the owned descendants.
 }
 
@@ -66,26 +62,39 @@ function canBind(host, port) {
 async function takeLock(runDir) {
   await mkdir(runDir, { recursive: true });
   if ((await lstat(runDir)).isSymbolicLink()) throw new Error('Refusing a redirected .run directory.');
-  statePath = join(runDir, 'service.json'); lockPath = join(runDir, 'manager.lock');
+
+  // The project control pipe is exclusive for the manager's entire lifetime.
+  // Windows releases its name even if the process dies before publishing state.
+  appControl = createControlServer();
+  let appPipe;
+  try { appPipe = await listenForProject(appControl, runDir); }
+  catch (error) {
+    if (error.code !== 'EADDRINUSE') throw error;
+    throw new Error('Another managed proxy is already running. Stop it before restarting.');
+  }
+
+  statePath = join(runDir, 'service.json');
   let previous;
   try { previous = JSON.parse(await readFile(statePath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   if (previous?.jobPipe && previous.controlToken) {
     let alive = false;
     try { alive = (await controlRequest(previous.jobPipe, 'ping', previous.controlToken)).ok; } catch {}
     if (alive) throw new Error('Another managed proxy is already running. Stop it before restarting.');
-  } else if (previous?.pid) {
-    try { process.kill(previous.pid, 0); throw new Error('A previous service instance is still running.'); }
-    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  } else if (previous?.pid && processAlive(previous.pid)) {
+    throw new Error('A previous service instance is still running.');
   }
-  try { lockHandle = await open(lockPath, 'wx'); }
-  catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    const previousLock = JSON.parse(await readFile(lockPath, 'utf8'));
-    try { process.kill(previousLock.proxyPid, 0); throw new Error('Another proxy manager is running or its PID was reused.'); }
-    catch (failure) { if (failure.code !== 'ESRCH') throw failure; }
-    await unlink(lockPath); lockHandle = await open(lockPath, 'wx');
+
+  // An older manager may still be starting with the file-based lock.
+  const legacyPath = join(runDir, 'manager.lock');
+  try {
+    const legacy = JSON.parse(await readFile(legacyPath, 'utf8'));
+    if (legacy?.proxyPid && processAlive(legacy.proxyPid)) throw new Error('Another proxy manager is running or its PID was reused.');
+  } catch (error) {
+    if (error.code === 'ENOENT') return appPipe;
+    if (!(error instanceof SyntaxError)) throw error;
   }
-  await lockHandle.writeFile(JSON.stringify({ proxyPid: process.pid, managerPid, runId: spec.runId }));
+  await unlink(legacyPath);
+  return appPipe;
 }
 
 function upstreamProbe(url, signal) {
@@ -103,16 +112,15 @@ async function waitForUpstream(binding, config) {
   const url = `http://${hostname}:${binding.port}`;
   while (Date.now() < deadline) {
     aborter.signal.throwIfAborted();
-    if (child.exitCode !== null) throw new Error('copilot-api exited before becoming ready.');
     const ownership = await controlRequest(jobPipe, 'owns-port', token, binding.port);
     if (ownership.owned && await upstreamProbe(url, aborter.signal)) return url;
-    await new Promise((r) => setTimeout(r, 250));
+    await delay(250, undefined, { signal: aborter.signal });
   }
   throw new Error('copilot-api did not become ready before upstreamStartupTimeoutMs.');
 }
 
-async function startControl() {
-  appControl = net.createServer((socket) => {
+function createControlServer() {
+  return net.createServer((socket) => {
     let data = ''; let handled = false; socket.setTimeout(2000, () => socket.destroy());
     socket.on('data', (chunk) => {
       if (handled) return;
@@ -127,8 +135,6 @@ async function startControl() {
     });
     socket.on('error', () => {});
   });
-  appControl.listen(pipePath(appPipe));
-  await once(appControl, 'listening');
 }
 
 async function publishState(temporary) {
@@ -158,46 +164,42 @@ async function saveState() {
   aborter.signal.throwIfAborted();
 }
 
+async function prepareManagedStart() {
+  const { config, binding, identity } = loadLaunchContext(spec);
+  log = createLogger({ level: config.logLevel });
+  const appPipe = await takeLock(resolve(spec.projectRoot, '.run'));
+  if (config.port === binding.port) throw new Error('Proxy and copilot-api cannot share the same port.');
+  await Promise.all([canBind(config.host, config.port), canBind(binding.host, binding.port)]);
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK']) process.on(signal, () => shutdown(0));
+  const manager = await controlRequest(jobPipe, 'ping', token);
+  if (!manager.ok || manager.pid !== managerPid || manager.childPid !== process.pid) {
+    throw new Error('Unexpected JobHost identity during startup.');
+  }
+  const healthHost = config.host.includes(':') ? `[${config.host}]` : config.host;
+  state = { version: VERSION, status: 'starting', runId: spec.runId, managerPid,
+    managerStartTimeUtcTicks: String(manager.startTimeUtcTicks), proxyPid: process.pid,
+    launcherPid: spec.launcherPid, copilotPid: null, copilotVersion: null,
+    managerPath: spec.managerPath, entryPath: resolve(spec.projectRoot, 'src/index.mjs'),
+    configPath: spec.configPath, ...identity, callerCwd: spec.cwd,
+    jobPipe, appPipe, controlToken: token, healthUrl: `http://${healthHost}:${config.port}/healthz`, upstream: null };
+  await saveState();
+  return { config, binding };
+}
+
 async function run() {
-  let config, binding;
-  if (mode.managed) {
-    config = loadConfig(spec.configPath, { allowMissing: !spec.explicitConfig, managedStart: true });
-    log = createLogger({ level: config.logLevel });
-    await takeLock(resolve(spec.projectRoot, '.run'));
-    binding = resolveBinding(spec.argv, process.env);
-    if (config.port === binding.port) throw new Error('Proxy and copilot-api cannot share the same port.');
-    await canBind(config.host, config.port); await canBind(binding.host, binding.port);
-    process.on('SIGINT', () => shutdown(0)); process.on('SIGTERM', () => shutdown(0)); process.on('SIGBREAK', () => shutdown(0));
-    await startControl();
-    const manager = await controlRequest(jobPipe, 'ping', token);
-    const healthHost = config.host.includes(':') ? `[${config.host}]` : config.host;
-    let configSource; try { configSource = await readFile(spec.configPath); } catch { configSource = Buffer.from('{}'); }
-    state = { version: VERSION, status: 'starting', runId: spec.runId, managerPid,
-      managerStartTimeUtcTicks: String(manager.startTimeUtcTicks), proxyPid: process.pid,
-      launcherPid: spec.launcherPid, copilotPid: null, copilotVersion: null,
-      managerPath: spec.managerPath, entryPath: resolve(spec.projectRoot, 'src/index.mjs'),
-      configPath: spec.configPath, configSha256: createHash('sha256').update(configSource).digest('hex').toUpperCase(),
-      argsDigest: createHash('sha256').update(JSON.stringify(spec.argv)).digest('hex'),
-      startupContextDigest: launchContextDigest(spec.argv, spec.cwd, process.env), callerCwd: spec.cwd,
-      jobPipe, appPipe, controlToken: token, healthUrl: `http://${healthHost}:${config.port}/healthz`, upstream: null };
-    await saveState();
-  }
+  const context = mode.managed ? await prepareManagedStart() : null;
   const packageInfo = await resolveLatestPackage({ signal: aborter.signal, cwd: spec.projectRoot, env: process.env, log });
-  const env = { ...process.env };
-  if (packageInfo.binDirectory) {
-    const existingPath = Object.entries(env).find(([key]) => key.toLowerCase() === 'path')?.[1] || '';
-    for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key];
-    env.Path = packageInfo.binDirectory + ';' + existingPath;
-  }
-  child = spawn(packageInfo.nodePath || process.execPath, [packageInfo.binPath, ...spec.argv], {
+  const env = prependPath(process.env, packageInfo.binDirectory);
+  const child = spawn(packageInfo.nodePath, [packageInfo.binPath, ...spec.argv], {
     cwd: spec.cwd, env, stdio: 'inherit', shell: false, windowsHide: false,
   });
-  const exitPromise = new Promise((resolveExit, reject) => {
-    child.once('error', reject);
-    child.once('exit', (code) => resolveExit(code ?? 1));
-  });
-  exitPromise.catch(() => {});
-  if (!mode.managed) { process.exitCode = await exitPromise; return; }
+  const exitPromise = once(child, 'exit').then(([code]) => code ?? 1);
+  if (!context) {
+    process.exitCode = await exitPromise;
+    return;
+  }
+
+  const { config, binding } = context;
   const startupExit = exitPromise.then((code) => {
     throw new Error(`copilot-api exited before startup completed (code ${code}).`);
   });
@@ -205,12 +207,11 @@ async function run() {
   const sqliteDbPath = resolveUsageDatabasePath({
     sqliteDbPath: config.sqliteDbPath, apiHome: parseApiHomeOption(spec.argv), cwd: spec.cwd,
   });
-  config = validateConfig({ ...config, upstream, sqliteDbPath }, { managedUpstream: true });
   const { createProxyServer } = await import('./server.mjs');
-  server = createProxyServer({ config, log, managedUpstream: true });
+  server = createProxyServer({ config: { ...config, upstream, sqliteDbPath }, log, managedUpstream: true });
   server.listen(config.port, config.host); await once(server, 'listening');
   server.on('error', () => shutdown(1));
-  Object.assign(state, {status:'ready', copilotPid:child.pid, copilotVersion:packageInfo.version, upstream});
+  Object.assign(state, { status: 'ready', copilotPid: child.pid, copilotVersion: packageInfo.version, upstream });
   await Promise.race([saveState(), startupExit]);
   log({ event: 'ready', version: VERSION, logLevel: config.logLevel, proxyPort: config.port, upstreamPort: binding.port,
     managerPid, proxyPid: process.pid, copilotVersion: packageInfo.version });

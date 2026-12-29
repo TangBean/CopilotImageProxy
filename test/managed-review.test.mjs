@@ -5,15 +5,21 @@ import { mkdir, mkdtemp, rm, readFile, writeFile, copyFile, cp, access } from 'n
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { controlRequest } from '../src/control.mjs';
+import { controlRequest, listenForProject, pipePath, removeStoppedState, stopManagedService } from '../src/control.mjs';
 import { buildSupervisor } from '../scripts/build-supervisor.mjs';
 import { createUpstreamPackageFixture } from './helpers/upstream-package.mjs';
 import { createUsageDb } from './helpers/usage-db.mjs';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+async function copyScript(directory, script) {
+  await mkdir(join(directory, 'scripts'), { recursive: true });
+  await Promise.all([script, 'service-state.ps1'].map(name =>
+    copyFile(join(projectRoot, 'scripts', name), join(directory, 'scripts', name))));
+}
 
 test('background start resolves an absolute config before validation from a different working directory', {
   skip: process.platform !== 'win32', timeout: 15000,
@@ -43,8 +49,7 @@ test('background start reports the launcher exit when service.json disappears be
   skip: process.platform !== 'win32', timeout: 15000,
 }, async t => {
   const { cwd, env } = await createUpstreamPackageFixture(t);
-  await mkdir(join(cwd, 'scripts'));
-  await copyFile(join(projectRoot, 'scripts', 'start.ps1'), join(cwd, 'scripts', 'start.ps1'));
+  await copyScript(cwd, 'start.ps1');
   await cp(join(projectRoot, 'src'), join(cwd, 'src'), { recursive: true });
   await writeFile(join(cwd, 'config.json'), '{}');
   await writeFile(join(cwd, 'src', 'index.mjs'), `
@@ -125,14 +130,126 @@ async function withManagedProxy(f, { env = f.env, extraArgs = [], entry = join(p
   }
 }
 
-test('managed startup publishes ready after a reader releases the starting state', {
-  skip: process.platform !== 'win32', timeout: 15000,
-}, async t => {
+async function managedFixture(t) {
   const f = await createUpstreamPackageFixture(t);
   await writeFile(f.binPath, `
     const http = require('node:http');
     http.createServer((req, res) => res.end()).listen(Number(process.argv.at(-1)), '127.0.0.1');
   `);
+  return f;
+}
+
+test('one project owns startup even without state and can restart after a hard exit or torn legacy lock', {
+  skip: process.platform !== 'win32', timeout: 20000,
+}, async t => {
+  const f = await managedFixture(t);
+  const runDir = join(f.cwd, '.run');
+  await mkdir(runDir);
+  await writeFile(join(runDir, 'manager.lock'), '{"proxyPid":');
+  await withManagedProxy(f, {}, async port => {
+    await rm(join(runDir, 'service.json'));
+    await assert.rejects(withManagedProxy(f, {}, () => assert.fail('second manager started')), /already running/);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 200);
+  });
+  await withManagedProxy(f, {}, async () => {
+    const state = JSON.parse(await readFile(join(runDir, 'service.json'), 'utf8'));
+    assert.equal(state.status, 'ready');
+    await assert.rejects(access(join(runDir, 'manager.lock')), { code: 'ENOENT' });
+  });
+});
+
+test('stale state cleanup yields to a new manager even before it publishes its own state', {
+  skip: process.platform !== 'win32', timeout: 10000,
+}, async t => {
+  const { cwd } = await createUpstreamPackageFixture(t);
+  const statePath = join(cwd, 'service.json');
+  const exited = spawnSync(process.execPath, ['--version'], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  const expected = { runId: randomUUID(), managerPid: exited.pid, ticks: '123' };
+  const original = JSON.stringify({
+    runId: expected.runId, managerPid: expected.managerPid, managerStartTimeUtcTicks: expected.ticks,
+  });
+  await writeFile(statePath, original);
+  const owner = net.createServer();
+  await listenForProject(owner, cwd);
+  try {
+    await removeStoppedState(statePath, expected);
+    assert.equal(await readFile(statePath, 'utf8'), original);
+  } finally { await new Promise(resolve => owner.close(resolve)); }
+  await removeStoppedState(statePath, { ...expected, runId: randomUUID() });
+  assert.equal(await readFile(statePath, 'utf8'), original);
+  await removeStoppedState(statePath, expected);
+  await assert.rejects(access(statePath), { code: 'ENOENT' });
+});
+
+test('stop rejects a replaced identity and does not equate pipe failure with process exit', {
+  skip: process.platform !== 'win32', timeout: 12000,
+}, async t => {
+  const { cwd } = await createUpstreamPackageFixture(t);
+  const statePath = join(cwd, 'service.json');
+  const state = {
+    runId: randomUUID(), managerPid: process.pid, managerStartTimeUtcTicks: '123',
+    jobPipe: 'cip-test-' + randomUUID(), appPipe: 'cip-test-' + randomUUID(), controlToken: randomUUID(),
+  };
+  const calls = [];
+  const job = net.createServer(socket => socket.once('data', () => {
+    calls.push('ping');
+    socket.end(JSON.stringify({ ok: true, pid: state.managerPid, startTimeUtcTicks: '123' }) + '\n');
+  }));
+  const app = net.createServer(socket => socket.once('data', () => {
+    calls.push('stop');
+    job.close();
+    socket.end('{"ok":true}\n');
+  }));
+  t.after(() => {
+    if (job.listening) job.close();
+    if (app.listening) app.close();
+  });
+  await Promise.all([
+    once(job.listen(pipePath(state.jobPipe)), 'listening'),
+    once(app.listen(pipePath(state.appPipe)), 'listening'),
+    writeFile(statePath, JSON.stringify(state)),
+  ]);
+  const expected = { runId: state.runId, managerPid: process.pid, ticks: '123' };
+  for (const changed of [{ runId: randomUUID() }, { managerPid: 1 }, { ticks: '124' }]) {
+    await assert.rejects(stopManagedService(statePath, { ...expected, ...changed }), /service changed/);
+  }
+  assert.deepEqual(calls, []);
+  await assert.rejects(stopManagedService(statePath, expected), /Control channel is unavailable/);
+  assert.deepEqual(calls, ['ping', 'stop']);
+});
+
+test('managed startup records the exact config bytes used even if the file changes before publication', {
+  skip: process.platform !== 'win32', timeout: 15000,
+}, async t => {
+  const f = await managedFixture(t);
+  const entry = join(f.cwd, 'replace-config.mjs');
+  await writeFile(entry, `
+    import fs from 'node:fs';
+    import { resolve } from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    const read = fs.readFileSync;
+    fs.readFileSync = (file, ...args) => {
+      const data = read(file, ...args);
+      if (file === resolve('config.json')) fs.writeFileSync(file, '{}');
+      return data;
+    };
+    syncBuiltinESMExports();
+    await import(${JSON.stringify(new URL('../src/managed.mjs', import.meta.url).href)});
+  `);
+  await withManagedProxy(f, { entry }, async port => {
+    const state = JSON.parse(await readFile(join(f.cwd, '.run', 'service.json'), 'utf8'));
+    const original = JSON.stringify({ port, usageTimezone: 'Z' });
+    assert.equal(await readFile(join(f.cwd, 'config.json'), 'utf8'), '{}');
+    assert.equal(state.configSha256, createHash('sha256').update(original).digest('hex').toUpperCase());
+    assert.equal((await fetch(state.healthUrl)).status, 200);
+  });
+});
+
+test('managed startup publishes ready after a reader releases the starting state', {
+  skip: process.platform !== 'win32', timeout: 15000,
+}, async t => {
+  const f = await managedFixture(t);
   const entry = join(f.cwd, 'hold-state.mjs');
   await writeFile(entry, `
     import fs from 'node:fs';
@@ -208,6 +325,27 @@ test('managed usage HTTP requests read the database in the child CLI home', {
   });
 });
 
+test('background stop tolerates removal of service.json during shutdown', {
+  skip: process.platform !== 'win32', timeout: 10000,
+}, async t => {
+  const { cwd, env } = await createUpstreamPackageFixture(t);
+  await mkdir(join(cwd, '.run'));
+  await copyScript(cwd, 'stop.ps1');
+  const command = String.raw`
+    function Test-Path {
+      if ($args -like '*service.json') { return $true }
+      Microsoft.PowerShell.Management\Test-Path @args
+    }
+    & .\scripts\stop.ps1
+  `;
+  const result = spawnSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+    cwd, env, encoding: 'utf8', windowsHide: true, timeout: 8000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /No managed service is recorded/);
+});
+
 test('stop script safely reclaims its verified JobHost when control authentication fails', {
   skip: process.platform !== 'win32', timeout: 20000,
 }, async (t) => {
@@ -216,13 +354,13 @@ test('stop script safely reclaims its verified JobHost when control authenticati
       const tempRoot = join(projectRoot, 'test', '.tmp');
       await mkdir(tempRoot, { recursive: true });
       const directory = await mkdtemp(join(tempRoot, 'stop-fallback-review-'));
-      for (const child of ['scripts', 'src', 'bin', '.run']) await mkdir(join(directory, child));
+      await Promise.all(['src', 'bin', '.run'].map(child => mkdir(join(directory, child))));
       const binary = buildSupervisor();
       const managerPath = join(directory, 'bin', versioned ? basename(binary) : 'JobHost.exe');
       const entryPath = join(directory, 'src', 'fixture.mjs');
       await Promise.all([
         copyFile(binary, managerPath),
-        copyFile(join(projectRoot, 'scripts', 'stop.ps1'), join(directory, 'scripts', 'stop.ps1')),
+        copyScript(directory, 'stop.ps1'),
         copyFile(join(projectRoot, 'src', 'control.mjs'), join(directory, 'src', 'control.mjs')),
         writeFile(entryPath, `
     import { spawn } from 'node:child_process';

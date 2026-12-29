@@ -280,12 +280,18 @@ test('decodes zstd and forwards ordinary JSON with correct length and headers', 
   const original = imagePayload(await fixtureImage());
   const compressed = zstdCompressSync(Buffer.from(JSON.stringify(original)));
   const result = await send(env.url, {
-    headers: { 'content-encoding': 'zstd', 'content-length': String(compressed.length) },
+    headers: {
+      'content-encoding': 'zstd', 'content-length': String(compressed.length),
+      'content-md5': 'old', digest: 'old', 'content-digest': 'old', 'repr-digest': 'old',
+    },
     body: compressed,
   });
   assert.equal(result.status, 200);
   const request = env.requests[0];
   assert.equal(request.headers['content-encoding'], undefined);
+  for (const name of ['content-md5', 'digest', 'content-digest', 'repr-digest']) {
+    assert.equal(request.headers[name], undefined, name);
+  }
   assert.equal(Number(request.headers['content-length']), request.body.length);
   assert.match(imageItems(JSON.parse(request.body))[0].image_url, /^data:image\/jpeg;base64,/);
 });
@@ -533,8 +539,10 @@ test('rejects malformed JSON that may contain images and unsupported encodings l
   const env = await setup(t);
   const malformed = await send(env.url, { body: '{"input_image":invalid-json}' });
   assert.equal(malformed.status, 400);
-  const encoding = await send(env.url, { headers: { 'content-encoding': 'x-unsupported-test' }, body: '{}' });
-  assert.equal(encoding.status, 415);
+  for (const name of ['x-unsupported-test', 'constructor']) {
+    const encoding = await send(env.url, { headers: { 'content-encoding': name }, body: '{}' });
+    assert.equal(encoding.status, 415, name);
+  }
   assert.equal(env.requests.length, 0);
 });
 
@@ -794,6 +802,7 @@ test('Console boot is independent of entry type, script count, build paths and p
     usageViewerHtml.replace('type="module"', 'type="text/javascript"'),
     usageViewerHtml.replace('/console/assets/index-sample.js', '/new/entry.mjs?v=1'),
     usageViewerHtml.replace('</head>', '<script type="module" src="/console/assets/index-other.js"></script></head>'),
+    usageViewerHtml.replace('</head>', '<link rel="modulepreload" href="/__cip/usage-viewer-client.mjs"></head>'),
     '<html><body><script src="/new/app.js"></script></body></html>',
     usageViewerHtml.replace('<head>', '<head>' + client),
   ]) {

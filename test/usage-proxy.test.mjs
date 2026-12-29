@@ -258,6 +258,10 @@ test('new or ambiguous filters stay on native requests and cannot broaden local 
     '/admin/token-usage?period=-1d&project=one', '/token-usage/daily?period=-1d&project=one',
     '/admin/token-usage/hourly?period=today&project=one',
     '/admin/token-usage/events?period=-1d&api_key_id=a&api_key_id=b',
+    '/admin/token-usage/daily?period=-1d&upstream_provider=github-copilot',
+    '/admin/token-usage/hourly?period=today&upstream_credential=chosen',
+    '/admin/token-usage/sessions?period=-1d&upstream_provider=provider&upstream_credential=',
+    '/admin/token-usage?period=-1d&upstream_provider=provider&upstream_credential=one%00two',
   ]) {
     assert.equal((await fetch(env.url + path)).status, 400);
   }

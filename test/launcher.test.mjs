@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseInvocation } from '../src/index.mjs';
-import { launchContextDigest } from '../src/launch-context.mjs';
+import { loadLaunchContext } from '../src/launch-context.mjs';
 import { mkdtempSync, symlinkSync, unlinkSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,12 +28,14 @@ test('direct commands and official help pass through; proxy options must precede
 });
 
 test('start identity distinguishes cwd, binding and inherited proxy environment without storing secrets', () => {
-  const args = ['start', '--proxy-env'];
-  const base = launchContextDigest(args, 'C:\\a', {});
-  assert.equal(base, launchContextDigest(args, 'c:\\a', {}));
-  assert.notEqual(base, launchContextDigest(args, 'C:\\b', {}));
-  assert.notEqual(base, launchContextDigest(args, 'C:\\a', { HOST: '::1' }));
-  assert.notEqual(base, launchContextDigest(args, 'C:\\a', { HTTPS_PROXY: 'http://example.invalid' }));
+  const argv = ['start', '--proxy-env'];
+  const configPath = fileURLToPath(new URL('../config.example.json', import.meta.url));
+  const digest = (cwd, env = {}) => loadLaunchContext({ argv, cwd, configPath }, env).identity.startupContextDigest;
+  const base = digest('C:\\a');
+  assert.equal(base, digest('c:\\a'));
+  assert.notEqual(base, digest('C:\\b'));
+  assert.notEqual(base, digest('C:\\a', { HOST: '::1' }));
+  assert.notEqual(base, digest('C:\\a', { HTTPS_PROXY: 'http://example.invalid' }));
   assert.match(base, /^[a-f0-9]{64}$/);
 });
 
@@ -42,8 +44,10 @@ test('npm-link style junction entry executes the CLI rather than silently return
   const alias = join(temporary, 'linked-project');
   try {
     symlinkSync(fileURLToPath(new URL('..', import.meta.url)), alias, 'junction');
-    const result = spawnSync(process.execPath, [join(alias,'src','index.mjs'),'--proxy-help'], {encoding:'utf8',timeout:10000});
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /official latest copilot-api/);
-  } finally { try { unlinkSync(alias); } finally { rmdirSync(temporary); } }
+    try {
+      const result = spawnSync(process.execPath, [join(alias, 'src', 'index.mjs'), '--proxy-help'], { encoding: 'utf8', timeout: 10000 });
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /official latest copilot-api/);
+    } finally { unlinkSync(alias); }
+  } finally { rmdirSync(temporary); }
 });

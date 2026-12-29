@@ -234,48 +234,69 @@ internal static class JobHost
     {
         PipeSecurity security = new PipeSecurity(); security.SetAccessRuleProtection(true, false);
         security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User, PipeAccessRights.FullControl, AccessControlType.Allow));
-        return new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, security);
+        return new NamedPipeServerStream(pipeName, PipeDirection.InOut, 2, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, security);
     }
 
-    private static void ServePipe(NamedPipeServerStream first)
+    private static string CommandReply(string command, out bool stop)
     {
-        NamedPipeServerStream pipe = first;
-        while (!closing)
+        const string invalid = "{\"ok\":false,\"error\":\"invalid_command\"}";
+        stop = false;
+        if (command == null) return invalid;
+        string[] parts = command.Split(' ');
+        if (parts.Length < 2 || !String.Equals(parts[1], token, StringComparison.Ordinal)) return invalid;
+        if (parts.Length == 2 && parts[0] == "ping")
+            return "{\"ok\":true,\"pid\":" + hostPid + ",\"childPid\":" + childPid +
+                ",\"parentPid\":" + parentPid + ",\"startTimeUtcTicks\":\"" + hostStartTimeUtcTicks + "\"}";
+        if (parts.Length == 2 && parts[0] == "stop")
         {
-            try
+            stop = true;
+            return "{\"ok\":true}";
+        }
+        int port;
+        if (parts.Length != 3 || parts[0] != "owns-port" ||
+            !Int32.TryParse(parts[2], out port) || port < 1 || port > 65535) return invalid;
+        try { return OwnsPort(port); }
+        catch { return "{\"ok\":false,\"error\":\"port_query_failed\"}"; }
+    }
+
+    private static void ServePipe(NamedPipeServerStream listener)
+    {
+        try
+        {
+            while (!closing)
             {
-                lock (pipeLock) { if (closing) { pipe.Dispose(); return; } currentPipe = pipe; }
-                pipe.WaitForConnection();
-                string command = ReadCommand(pipe); string result = "{\"ok\":false,\"error\":\"invalid_command\"}"; bool stop = false;
-                if (command != null)
+                using (NamedPipeServerStream client = listener)
                 {
-                    string[] parts = command.Split(' ');
-                    if (parts.Length >= 2 && String.Equals(parts[1], token, StringComparison.Ordinal))
+                    lock (pipeLock)
                     {
-                        if (parts.Length == 2 && parts[0] == "ping") result = "{\"ok\":true,\"pid\":" + hostPid + ",\"childPid\":" + childPid + ",\"parentPid\":" + parentPid + ",\"startTimeUtcTicks\":\"" + hostStartTimeUtcTicks + "\"}";
-                        else if (parts.Length == 2 && parts[0] == "stop") { result = "{\"ok\":true}"; stop = true; }
-                        else if (parts.Length == 3 && parts[0] == "owns-port")
-                        {
-                            int port;
-                            if (Int32.TryParse(parts[2], out port) && port > 0 && port < 65536)
-                            {
-                                try { result = OwnsPort(port); }
-                                catch { result = "{\"ok\":false,\"error\":\"port_query_failed\"}"; }
-                            }
-                        }
+                        if (closing) return;
+                        currentPipe = client;
                     }
+                    try { client.WaitForConnection(); }
+                    catch (IOException)
+                    {
+                        listener = NewPipe();
+                        continue;
+                    }
+                    // Publish the next instance before replying. A caller may connect
+                    // again as soon as it reads the reply, before this client closes.
+                    listener = NewPipe();
+                    try
+                    {
+                        bool stop;
+                        string result = CommandReply(ReadCommand(client), out stop);
+                        byte[] response = Encoding.UTF8.GetBytes(result + "\n");
+                        client.Write(response, 0, response.Length);
+                        client.Flush();
+                        if (stop) stopRequested.Set();
+                    }
+                    catch (IOException) { /* Client disconnected. */ }
+                    catch (AggregateException) { /* ReadAsync failed after disconnect. */ }
                 }
-                byte[] response = Encoding.UTF8.GetBytes(result + "\n"); pipe.Write(response, 0, response.Length); pipe.Flush();
-                if (stop) stopRequested.Set();
-            }
-            catch { if (closing) return; }
-            finally { pipe.Dispose(); lock (pipeLock) { if (Object.ReferenceEquals(currentPipe, pipe)) currentPipe = null; } }
-            if (!closing)
-            {
-                try { pipe = NewPipe(); }
-                catch { stopRequested.Set(); return; }
             }
         }
+        catch { if (!closing) stopRequested.Set(); }
+        finally { listener.Dispose(); }
     }
 
     public static int Main(string[] args)

@@ -1,3 +1,11 @@
+export class UsageRangeError extends Error {
+  constructor(status, type, message) {
+    super(message);
+    this.name = 'UsageRangeError';
+    Object.assign(this, { status, type });
+  }
+}
+
 const maxJsonBytes = 32 * 1024 * 1024;
 
 export class UsageResponseError extends Error {

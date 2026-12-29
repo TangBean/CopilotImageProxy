@@ -22,6 +22,7 @@ function breakdown(document, picker) {
 
 const accessHeaders = ['authorization', 'x-api-key', 'x-goog-api-key'];
 const sameAccess = (a, b) => a && accessHeaders.every(name => a.headers.get(name) === b.headers.get(name));
+const sameScope = (a, b) => sameAccess(a, b) && a.filters === b.filters;
 
 function usageRequest(window, input, init, prefix, relative) {
   const method = init?.method ?? input?.method ?? 'GET';
@@ -46,7 +47,74 @@ function usageRequest(window, input, init, prefix, relative) {
   for (const name of accessHeaders) {
     if (original.has(name)) headers.set(name, original.get(name));
   }
-  return { url, override, kind, prefix, period, filters: filters.toString(), headers };
+  return { url, override, kind, period, filters: filters.toString(), headers };
+}
+
+function sessionTitles(document) {
+  const titles = new Map();
+
+  function restoreCell(cell, { id, title }) {
+    if (!cell.childElementCount && cell.title === id && cell.textContent === title) cell.textContent = id;
+    titles.delete(cell);
+  }
+
+  function restoreTitles() {
+    for (const [cell, item] of titles) restoreCell(cell, item);
+  }
+
+  function showTitles(state) {
+    for (const [cell, item] of titles) {
+      if (!cell.isConnected || cell.title !== item.id || cell.textContent !== item.title) restoreCell(cell, item);
+    }
+    if (!state.titles) return;
+    for (const cell of document.querySelectorAll('td[title]')) {
+      const id = cell.title;
+      if (!state.ids.has(id) || cell.childElementCount || cell.textContent !== id) continue;
+      const heading = cell.closest('table')?.querySelector('thead tr')?.children[cell.cellIndex]?.textContent.trim();
+      const session = cell.dataset.field ? cell.dataset.field === 'session_id' :
+        heading ? /^(session|会话)(\s*id)?$/i.test(heading) : cell.classList.contains('font-mono');
+      if (!session) continue;
+      const title = Object.hasOwn(state.titles, id) && state.titles[id];
+      if (typeof title !== 'string' || !title.trim() || title === id) continue;
+      titles.set(cell, { id, title });
+      cell.textContent = title;
+    }
+  }
+
+  return { restore: restoreTitles, show: showTitles };
+}
+
+function createPanels(document, createTrendChart, hourly) {
+  const colors = new Map();
+  const host = document.createElement('div');
+  host.dataset.cipTrends = '';
+  const speed = createTrendChart(document, 'output-speed', colors);
+  const cost = hourly ? null : createTrendChart(document, 'cost', colors);
+  host.append(speed.panel);
+  if (cost) host.append(cost.panel);
+  let rendered;
+  let language;
+  return {
+    host,
+    show(plot, anchor) {
+      if (host.nextSibling !== anchor) anchor.before(host);
+      if (rendered === plot && language === document.documentElement.lang) return;
+      speed.update({ ...plot, hourly });
+      cost?.update(plot);
+      rendered = plot;
+      language = document.documentElement.lang;
+    },
+    dispose() {
+      speed.dispose();
+      cost?.dispose();
+      host.remove();
+    },
+  };
+}
+
+function isIsolated(response) {
+  const isolation = response.headers.get('x-api-key-usage-isolated');
+  return isolation !== null && isolation !== 'false';
 }
 
 export function installUsageViewer(window, requestedPeriod) {
@@ -63,12 +131,14 @@ export function installUsageViewer(window, requestedPeriod) {
   let initializing = true;
   let bootstrap = null;
   let current = null;
+  let todaySummary;
   let createTrendChart;
   let charts = null;
   let queued = false;
-  const titles = new Map();
+  const titles = sessionTitles(document);
 
   function updatePeriod(value) {
+    if (current && current.period !== value) clear();
     selection = value;
     const url = new URL(location.href);
     if (url.searchParams.get('period') === value) return;
@@ -78,6 +148,7 @@ export function installUsageViewer(window, requestedPeriod) {
 
   function syncPicker(next) {
     const mounted = !picker && next;
+    if (picker && !next) clear();
     picker = next;
     if (!picker) {
       bootstrap = null;
@@ -96,9 +167,9 @@ export function installUsageViewer(window, requestedPeriod) {
     if (mounted) {
       const change = selection && picker.value !== selection &&
         Array.from(picker.options).some(option => option.value === selection);
-      // When the async module arrived after first paint, use the native
-      // control once to catch up with the already rendered query.
-      const catchUp = initializing && !current && breakdown(document, picker);
+      // React can remount a populated panel without fetching again. Use the
+      // native control to recover the current filters on that mount.
+      const catchUp = !current && breakdown(document, picker);
       initializing = false;
       if (change) picker.value = selection;
       if (change || catchUp) picker.dispatchEvent(new window.Event('change', { bubbles: true }));
@@ -106,98 +177,51 @@ export function installUsageViewer(window, requestedPeriod) {
     }
   }
 
-  function restoreTitles() {
-    for (const [cell, { id, title }] of titles) {
-      if (cell.isConnected && !cell.childElementCount && cell.title === id && cell.textContent === title) cell.textContent = id;
-    }
-    titles.clear();
-  }
-
-  function showTitles(state) {
-    for (const [cell, item] of titles) {
-      if (!cell.isConnected || cell.title !== item.id) titles.delete(cell);
-    }
-    if (!state.titles) return;
-    for (const cell of document.querySelectorAll('td[title]')) {
-      const id = cell.title;
-      if (!state.ids.has(id) || cell.childElementCount || cell.textContent !== id) continue;
-      const heading = cell.closest('table')?.querySelector('thead tr')?.children[cell.cellIndex]?.textContent.trim();
-      const session = cell.dataset.field ? cell.dataset.field === 'session_id' :
-        heading ? /^(session|会话)(\s*id)?$/i.test(heading) : cell.classList.contains('font-mono');
-      if (!session) continue;
-      const title = Object.hasOwn(state.titles, id) && state.titles[id];
-      if (typeof title !== 'string' || !title.trim() || title === id) continue;
-      titles.set(cell, { id, title });
-      cell.textContent = title;
-    }
-  }
-
-  function removeCharts() {
-    if (charts) {
-      charts.speed.dispose();
-      charts.cost.dispose();
-      charts.host.remove();
-      charts = null;
-    }
-  }
-
   function clear() {
     current?.controller.abort();
     current = null;
-    restoreTitles();
-    removeCharts();
+    titles.restore();
+    charts?.dispose();
+    charts = null;
   }
 
-  function showCharts(state, anchor) {
-    if (!charts) {
-      const colors = new Map();
-      const host = document.createElement('div');
-      host.dataset.cipTrends = '';
-      const speed = createTrendChart(document, 'output-speed', colors);
-      const cost = createTrendChart(document, 'cost', colors);
-      charts = { host, speed, cost };
-      host.append(speed.panel, cost.panel);
-    }
-    const { host, speed, cost } = charts;
-    if (host.nextSibling !== anchor) anchor.before(host);
-    const language = document.documentElement.lang;
-    if (charts.rendered === state.plot && charts.language === language) return;
-    charts.rendered = state.plot;
-    charts.language = language;
-    const hourly = state.period === 'today';
-    speed.update({ ...state.plot, hourly });
-    if (hourly) cost.panel.remove();
-    else {
-      if (!cost.panel.isConnected) host.append(cost.panel);
-      cost.update(state.plot);
-    }
+  function isolate(state) {
+    if (state.isolated) return;
+    state.isolated = true;
+    state.controller.abort();
+    state.titles = null;
+    titles.restore();
+    state.plot = { error: state.period === 'today' ? 'isolated' : 'failed' };
+    schedule();
   }
 
-  async function loadLocal(state, path) {
-    const response = await nativeFetch(location.origin + state.prefix + path, {
-      headers: state.headers, cache: 'no-store', mode: 'same-origin', redirect: 'error', signal: state.controller.signal,
-    });
-    if (!response.ok || response.headers.get('x-api-key-usage-isolated') === 'true') return null;
-    return response.json();
+  async function loadLocal(state, path, apply) {
+    const { signal } = state.controller;
+    let data = null;
+    try {
+      const response = await nativeFetch(location.origin + prefix + path, {
+        headers: state.headers, cache: 'no-store', mode: 'same-origin', redirect: 'error', signal,
+      });
+      if (signal.aborted) return;
+      if (isIsolated(response)) return isolate(state);
+      if (response.ok) data = await response.json();
+    } catch { /* The panel or title fallback handles a missing result. */ }
+    if (signal.aborted) return;
+    apply(data);
+    schedule();
   }
 
   function loadExtras(state) {
-    if (!state.authorized || state.pending || state.isolated || state.controller.signal.aborted) return;
-    if (createTrendChart && charts && state.period === 'today' && !state.hourlyStarted) {
-      state.hourlyStarted = true;
-      loadLocal(state, '/token-usage/hourly?' + state.filters).catch(() => null).then(summary => {
-        if (state !== current || state.isolated) return;
+    if (!state.authorized || state.controller.signal.aborted) return;
+    if (charts && state.period === 'today' && !state.started.has('hourly')) {
+      state.started.add('hourly');
+      void loadLocal(state, '/token-usage/hourly?' + state.filters, summary => {
         state.plot = Array.isArray(summary?.hours) ? { summary } : { error: 'failed' };
-        schedule();
       });
     }
-    if (state.ids.size && !state.titlesStarted) {
-      state.titlesStarted = true;
-      loadLocal(state, '/__session-titles').catch(() => null).then(names => {
-        if (state !== current || state.isolated) return;
-        state.titles = names;
-        schedule();
-      });
+    if (state.ids.size && !state.started.has('titles')) {
+      state.started.add('titles');
+      void loadLocal(state, '/__session-titles', names => { state.titles = names; });
     }
   }
 
@@ -210,14 +234,17 @@ export function installUsageViewer(window, requestedPeriod) {
     }
     const anchor = breakdown(document, picker);
     if (anchor && createTrendChart && current.failedPlot !== current.plot) {
-      try { showCharts(current, anchor); }
-      catch {
+      try {
+        charts ??= createPanels(document, createTrendChart, current.period === 'today');
+        charts.show(current.plot, anchor);
+      } catch {
         current.failedPlot = current.plot;
-        removeCharts();
+        charts?.dispose();
+        charts = null;
       }
     } else charts?.host.remove();
     loadExtras(current);
-    showTitles(current);
+    titles.show(current);
   }
 
   function schedule() {
@@ -231,50 +258,40 @@ export function installUsageViewer(window, requestedPeriod) {
   }
 
   function begin(request) {
-    const { prefix, filters, period, headers, kind } = request;
-    const primary = kind === 'summary' || kind === 'daily';
-    const same = sameAccess(current, request) && current.filters === filters;
-    if (!same || (primary && current.started.has(kind))) {
-      const previous = same && current.failedPlot !== current.plot ? current.plot.summary : null;
-      if (!same) clear();
-      else {
-        current.controller.abort();
-        restoreTitles();
-      }
-      current = {
-        prefix, filters, period, headers, controller: new AbortController(),
-        plot: { loading: true, summary: previous }, ids: new Set(), started: new Set(), pending: 0,
-      };
-    }
-    current.started.add(kind);
-    current.pending++;
+    const { filters, period, headers, kind } = request;
+    const primary = period === 'today' ? 'summary' : 'daily';
+    const same = sameScope(current, request);
+    // An older daily request can fail after a switch and trigger its own
+    // summary fallback. Only the primary request starts a new refresh.
+    if (kind !== primary) return same ? current : null;
+    let previous;
+    if (same) {
+      if (current.failedPlot !== current.plot) previous = current.plot.summary;
+      current.controller.abort();
+      titles.restore();
+    } else clear();
+    current = {
+      filters, period, headers, primary, controller: new AbortController(),
+      plot: { loading: true, summary: previous }, ids: new Set(), started: new Set(),
+    };
     schedule();
     return current;
   }
 
-  // The native caller can consume its response before local queries finish.
+  // Observe a clone. Only a successful summary or daily response enables local reads.
   async function observe(request, pending) {
     const state = begin(request);
+    if (!state) return;
     const { kind } = request;
     try {
       const response = await pending;
       if (state !== current) return;
-      const isolation = response.headers.get('x-api-key-usage-isolated');
-      const isolated = isolation !== null && isolation !== 'false';
-      if (isolated && !state.isolated) {
-        state.isolated = true;
-        state.titles = null;
-        state.controller.abort();
-        restoreTitles();
-        state.plot = state.period === 'today' ? { error: 'isolated' } : { loading: true };
-      }
-      if (response.status === 401 || response.status === 403) {
-        clear();
-        return;
-      }
+      if (response.status === 401 || response.status === 403) return clear();
+      const isolated = isIsolated(response);
+      if (isolated) isolate(state);
       if (!response.ok) throw new Error();
       const data = await response.clone().json();
-      if (state !== current || (state.isolated && !isolated)) return;
+      if (state !== current || state.isolated && !isolated) return;
       if (data.period !== (state.period.startsWith('-') ? 'custom' : state.period)) throw new Error();
       if (kind === 'events' || kind === 'sessions') {
         for (const row of data.items) if (row.session_id) state.ids.add(row.session_id);
@@ -282,18 +299,31 @@ export function installUsageViewer(window, requestedPeriod) {
       }
       if (typeof data.range?.display_label === 'string') state.displayLabel = data.range.display_label;
       state.authorized = true;
-      if (state.period !== 'today' && (kind === 'daily' || !state.started.has('daily'))) {
+      if (state.period !== 'today' && kind === 'daily') {
         state.plot = Array.isArray(data.days) ? { summary: data } : { error: 'failed' };
       }
     } catch {
-      if ((kind === 'daily' && state.period !== 'today') || (kind === 'summary' && state.period === 'today')) {
-        state.plot = { error: 'failed' };
-      }
+      if (kind === state.primary && !state.isolated) state.plot = { error: 'failed' };
     } finally {
-      state.pending--;
-      if (!state.pending && state.isolated && state.plot.loading) state.plot = { error: 'failed' };
       if (state === current) schedule();
     }
+  }
+
+  function track(request, pending) {
+    // A failed relative day can fall back to a lone Today summary with old
+    // filters. A native Today refresh issues its summary and pages together.
+    if (request.kind === 'summary' && request.period === 'today') {
+      const summary = { request, pending };
+      todaySummary = summary;
+      window.queueMicrotask(() => { if (todaySummary === summary) todaySummary = null; });
+      return;
+    }
+    const page = request.kind === 'events' || request.kind === 'sessions';
+    if (page && todaySummary && sameScope(todaySummary.request, request)) {
+      void observe(todaySummary.request, todaySummary.pending).catch(() => {});
+      todaySummary = null;
+    }
+    void observe(request, pending).catch(() => {});
   }
 
   window.fetch = (input, init) => {
@@ -317,7 +347,7 @@ export function installUsageViewer(window, requestedPeriod) {
       }
     } catch { return nativeFetch(input, init); }
     const pending = nativeFetch(input, init);
-    if (request && request.kind !== 'traces') void observe(request, pending).catch(() => {});
+    if (request && request.kind !== 'traces') track(request, pending);
     if (share) {
       bootstrap.set(request.url.href, { headers: request.headers, pending });
       return pending.then(response => response.clone());

@@ -176,6 +176,102 @@ test('titles and hours settle independently of native tables, and missing titles
   assert.deepEqual(view.cells, ['Local <test> title', 'Local <test> title']);
 });
 
+test('a slow sessions page does not block hours or titles for the events already shown', async t => {
+  const sessions = Promise.withResolvers();
+  const view = await dashboard(t, { respond(url) {
+    if (url.pathname.endsWith('/sessions')) return sessions.promise;
+  } });
+  assert.equal(points(view, 'output-speed').length, 24);
+  assert.equal(view.cells[0], 'Local <test> title');
+  sessions.resolve({ period: 'today', items: [{ session_id: 'thread-2' }] });
+  await view.settle();
+  assert.deepEqual(view.paths, ['/token-usage', ...rows, ...local]);
+});
+
+test('a local isolation response cancels its sibling and prevents stale data from repainting', async t => {
+  for (const blocked of local) {
+    const delayed = Promise.withResolvers();
+    const view = await dashboard(t, { respond(url) {
+      if (url.pathname === blocked) {
+        return new Response(null, { status: 403, headers: { 'x-api-key-usage-isolated': 'true' } });
+      }
+      if (local.includes(url.pathname)) return delayed.promise;
+    } });
+    assert.ok(view.calls.find(call => call.url.pathname === blocked).init.signal.aborted);
+    delayed.resolve(blocked.endsWith('titles') ? hourlySummary({ 1: { stale: 88 } }) : { 'thread-1': 'stale' });
+    await view.settle();
+    assert.equal(view.cells[0], 'thread-1');
+    assert.equal(points(view, 'output-speed').length, 0);
+    assert.match(find(view.document, 'output-speed-panel').textContent, /isolated/);
+  }
+});
+
+test('returning to an already populated usage panel reloads after releasing the previous view', async t => {
+  for (const admin of [false, true]) {
+    let title = 'before';
+    const view = await dashboard(t, { admin, respond(url) {
+      if (url.pathname.endsWith('/__session-titles')) return { 'thread-1': title };
+    } });
+    const main = view.document.querySelector('main');
+    assert.equal(view.cells[0], 'before');
+    main.remove();
+    await view.settle();
+    assert.ok(view.calls.slice(-2).every(call => call.init.signal.aborted));
+    assert.equal(main.querySelector('td[title]').textContent, 'thread-1');
+    assert.equal(points(view, 'output-speed').length, 0);
+    const count = view.calls.length;
+    title = 'after';
+    view.document.body.append(main);
+    await view.settle();
+    assert.equal(view.calls.length, count * 2);
+    assert.equal(points(view, 'output-speed').length, 24);
+    assert.equal(view.cells[0], 'after');
+  }
+});
+
+test('late summary fallbacks from old periods or key filters cannot replace the current daily view', async t => {
+  const view = await dashboard(t, { admin: true, query: '?period=last_30_days' });
+  await view.refresh({ api_key_id: 'active' });
+  const chart = find(view.document, 'output-speed-chart');
+  assert.ok(chart);
+  for (const extra of [
+    { period: 'last_7_days' }, { api_key_id: 'old' }, { upstream_provider: 'other', upstream_credential: 'old' },
+  ]) {
+    const response = await view.send('', extra);
+    assert.equal(response.status, 200);
+    await view.settle();
+    assert.equal(find(view.document, 'output-speed-chart'), chart);
+    assert.equal(points(view, 'cost').length, daily.days.length);
+    assert.equal(view.cells[0], 'Local <test> title');
+  }
+});
+
+test('a failed relative day normalized to a lone Today summary cannot replace the next view', async t => {
+  for (const period of ['today', 'last_7_days']) {
+    const delayed = Promise.withResolvers();
+    const view = await dashboard(t, { admin: true, query: '?period=-1d', respond(url) {
+      if (url.searchParams.get('api_key_id') !== 'old') return;
+      if (url.pathname.endsWith('/daily')) return delayed.promise;
+      if (url.pathname.endsWith('/hourly')) return hourlySummary({ 9: { stale: 999 } });
+    } });
+    const fallback = view.send('/daily', { api_key_id: 'old' }).then(response => {
+      assert.equal(response.status, 501);
+      return view.send('', { period: 'today', api_key_id: 'old' });
+    });
+    await view.change(period);
+    await view.refresh({ api_key_id: 'active' });
+    const chart = find(view.document, 'output-speed-chart');
+    assert.ok(chart);
+    const count = view.calls.length;
+    delayed.resolve(new Response(null, { status: 501 }));
+    assert.equal((await fallback).status, 200);
+    await view.settle();
+    assert.equal(view.calls.length, count + 1);
+    assert.equal(find(view.document, 'output-speed-chart'), chart);
+    assert.equal(view.cells[0], 'Local <test> title');
+  }
+});
+
 test('late hourly results cannot overwrite a new refresh, period or credential', async t => {
   const older = Promise.withResolvers();
   const later = Promise.withResolvers();

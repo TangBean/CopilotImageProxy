@@ -13,10 +13,10 @@ test('cost follows amount precedence, nanos fallback, measured zero, and USD onl
     nano: [{ currency: 'USD', total_cost_nanos: 1 }],
     zero: [usd(0)],
     eur: [{ currency: 'EUR', amount: 8 }],
-    mixed: [{ currency: 'EUR', amount: 999 }, usd(0.25)],
-    missing: [], invalid: [usd(NaN)],
+    mixed: [null, { currency: 'EUR', amount: 999 }, usd(0.25)],
+    missing: [], invalid: [usd(NaN)], malformed: {},
   })));
-  assert.deepEqual(view.tooltips, ['11/03\nTotal: —\namount: 0.125\neur: —\ninvalid: —\nmissing: —\nmixed: 0.25\nnano: 0.000000001\nzero: 0']);
+  assert.deepEqual(view.tooltips, ['11/03\nTotal: —\namount: 0.125\neur: —\ninvalid: —\nmalformed: —\nmissing: —\nmixed: 0.25\nnano: 0.000000001\nzero: 0']);
   assert.equal(view.root.querySelectorAll('circle').length, 4);
   assert.doesNotMatch(textOf(view.root), /NaN|Infinity|999/);
   assert.equal(textOf(view.root.querySelector('#cost-title')), 'Cost (USD)');

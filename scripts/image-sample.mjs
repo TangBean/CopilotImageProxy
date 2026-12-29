@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { imageParts } from '../src/image-body.mjs';
 
 // Read model-visible images only; UI mirror events are not additional samples.
 export async function readImageSample(filename, minimumImages = 1) {
@@ -11,13 +12,9 @@ export async function readImageSample(filename, minimumImages = 1) {
     let row;
     try { row = JSON.parse(lines[index]); }
     catch { throw new Error(`Invalid rollout JSON at line ${index + 1}.`); }
-    if (row?.type !== 'response_item') continue;
-    const item = row.payload;
-    const parts = item?.type === 'message' ? item.content :
-      ['custom_tool_call_output', 'function_call_output'].includes(item?.type) ? item.output : null;
-    if (!Array.isArray(parts)) continue;
-    for (const part of parts) {
-      if (part?.type === 'input_image' && typeof part.image_url === 'string' && /^data:image\//i.test(part.image_url)) {
+    if (row?.type !== 'response_item' || !row.payload?.type) continue;
+    for (const part of imageParts(row.payload)) {
+      if (typeof part.image_url === 'string' && /^data:image\//i.test(part.image_url)) {
         images.push(part);
       }
     }

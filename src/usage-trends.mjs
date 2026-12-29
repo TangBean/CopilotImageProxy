@@ -40,7 +40,8 @@ function modelColor(colors, model) {
 }
 
 function usd(row) {
-  const cost = row?.costs?.find(item => item.currency === 'USD');
+  if (!Array.isArray(row?.costs)) return null;
+  const cost = row.costs.find(item => item?.currency === 'USD');
   if (Number.isFinite(cost?.amount)) return cost.amount;
   return Number.isFinite(cost?.total_cost_nanos) ? cost.total_cost_nanos / 1e9 : null;
 }

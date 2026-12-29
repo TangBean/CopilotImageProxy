@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { access, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PACKAGE_NAME, VERSION_PATTERN, MARKER_ENV, VERSION_ENV } from './locate-package.mjs';
+import { PACKAGE_NAME, VERSION_PATTERN, MARKER_ENV, VERSION_ENV, environmentPath } from './locate-package.mjs';
 
 const PROJECT_ROOT = fileURLToPath(new URL('../', import.meta.url));
 const LOCATOR_PATH = fileURLToPath(new URL('./locate-package.mjs', import.meta.url));
@@ -113,41 +113,27 @@ async function resolveNpmCli(nodePath, env) {
   ].filter((candidate) => typeof candidate === 'string' && path.isAbsolute(candidate) && /npm-cli\.[cm]?js$/i.test(candidate));
   for (const candidate of candidates) {
     try {
-      await access(candidate);
       if ((await stat(candidate)).isFile()) return await realpath(candidate);
     } catch { /* Try the next runtime-owned npm entry point. */ }
   }
   throw failure('UPSTREAM_NPM_NOT_FOUND', 'Cannot locate npm-cli.js beside Node.js. Install Node.js with npm before starting the proxy.');
 }
 
-function npmEnvironment(env, nodePath) {
-  const output = { ...env, npm_config_offline: 'false', npm_config_prefer_online: 'true', npm_config_prefer_offline: 'false' };
-  const pathKeys = Object.keys(output).filter((key) => key.toLowerCase() === 'path');
-  const inheritedPath = pathKeys.length ? String(output[pathKeys[0]] || '') : '';
-  for (const key of pathKeys) delete output[key];
-  const nodeDirectory = path.dirname(nodePath);
-  const normalize = (value) => {
-    const unquoted = value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1) : value;
-    const absolute = path.resolve(unquoted);
-    return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
-  };
-  const entries = inheritedPath.split(path.delimiter).filter((entry) => entry && normalize(entry) !== normalize(nodeDirectory));
-  output[process.platform === 'win32' ? 'Path' : 'PATH'] = [nodeDirectory, ...entries].join(path.delimiter);
+export function prependPath(env, directory) {
+  const output = { ...env };
+  const inheritedPath = environmentPath(env) || '';
+  for (const key of Object.keys(output)) if (key.toLowerCase() === 'path') delete output[key];
+  const key = process.platform === 'win32' ? 'Path' : 'PATH';
+  output[key] = inheritedPath ? directory + path.delimiter + inheritedPath : directory;
   return output;
 }
 
 function runNpm({ nodePath, npmCli, args, cwd, env, signal, phase }) {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
-    let settled = false;
     let pendingFailure;
     let outputSize = 0;
     const output = [];
-    const complete = (callback, value) => {
-      if (settled) return;
-      settled = true;
-      callback(value);
-    };
     const child = spawn(nodePath, [npmCli, ...args], {
       cwd, env, signal, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -168,12 +154,12 @@ function runNpm({ nodePath, npmCli, args, cwd, env, signal, phase }) {
       pendingFailure ||= signal?.aborted ? signal.reason : failure('UPSTREAM_NPM_FAILED', `Cannot run npm during ${phase}.`, { phase, cause: error });
     });
     child.once('close', (exitCode, exitSignal) => {
-      if (signal?.aborted) return complete(reject, signal.reason);
-      if (pendingFailure) return complete(reject, pendingFailure);
+      if (signal?.aborted) return reject(signal.reason);
+      if (pendingFailure) return reject(pendingFailure);
       if (exitCode !== 0) {
-        return complete(reject, failure('UPSTREAM_NPM_FAILED', `npm ${phase} failed; no cached-version fallback was used.`, { phase, exitCode, exitSignal }));
+        return reject(failure('UPSTREAM_NPM_FAILED', `npm ${phase} failed; no cached-version fallback was used.`, { phase, exitCode, exitSignal }));
       }
-      complete(resolve, Buffer.concat(output).toString('utf8'));
+      resolve(Buffer.concat(output).toString('utf8'));
     });
   });
 }
@@ -185,7 +171,10 @@ export async function resolveLatestPackage({ signal, log = () => {}, cwd = PROJE
   const nodePath = await realpath(process.execPath);
   const npmCli = await resolveNpmCli(nodePath, env);
   const npmCwd = path.resolve(cwd);
-  const npmEnv = npmEnvironment(env, nodePath);
+  const npmEnv = {
+    ...prependPath(env, path.dirname(nodePath)),
+    npm_config_offline: 'false', npm_config_prefer_online: 'true', npm_config_prefer_offline: 'false',
+  };
   // A fresh metadata cache prevents npm's stale-on-network-error behavior from
   // silently turning "latest" into an old cached version. Package installation
   // below still uses the user's normal npm cache, so tarballs remain reusable.
@@ -230,8 +219,10 @@ export async function resolveLatestPackage({ signal, log = () => {}, cwd = PROJE
     typeof location[key] === 'string' && path.isAbsolute(location[key]))) {
     throw failure('UPSTREAM_INVALID_LOCATION', 'The located copilot-api package does not match the requested exact version.');
   }
-  if (!(await stat(location.binPath)).isFile() || !(await stat(location.binDirectory)).isDirectory() ||
-      await realpath(location.nodePath) !== nodePath) {
+  const [bin, directory, runtime] = await Promise.all([
+    stat(location.binPath), stat(location.binDirectory), realpath(location.nodePath),
+  ]);
+  if (!bin.isFile() || !directory.isDirectory() || runtime !== nodePath) {
     throw failure('UPSTREAM_INVALID_LOCATION', 'The located copilot-api entry or runtime is invalid.');
   }
   signal?.throwIfAborted();

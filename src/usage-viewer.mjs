@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { parse } from 'parse5';
+import { identityContentType, replaceBodyHeaders } from './http-headers.mjs';
 
 export const consolePages = new Set(['/console', '/console/', '/console/index.html', '/console/usage', '/console/usage/']);
 const clientPath = '/__cip/usage-viewer-client.mjs';
@@ -15,6 +16,14 @@ export function consoleAsset(path) {
   return { reply: readFile(file).then(body => ({ status: 200, headers, body }), () => ({ status: 404, headers })) };
 }
 
+function hasExtension(node) {
+  if (node.tagName === 'script') {
+    const src = node.attrs.find(attr => attr.name === 'src')?.value;
+    return src?.split(/[?#]/, 1)[0] === clientPath;
+  }
+  return node.childNodes?.some(hasExtension) ?? false;
+}
+
 // The native page normalizes an unknown period to Today before a slow module
 // can read the location. Carry just the validated relative day across that race.
 function addExtension(bytes, relative) {
@@ -23,7 +32,7 @@ function addExtension(bytes, relative) {
     const html = document.childNodes.find(node => node.tagName === 'html');
     const head = html?.childNodes.find(node => node.tagName === 'head');
     const offset = head?.sourceCodeLocation?.startTag?.endOffset;
-    if (offset && !bytes.includes(clientPath)) {
+    if (offset && !hasExtension(html)) {
       const src = relative ? clientPath + '?period=' + encodeURIComponent(relative) : clientPath;
       const script = Buffer.from(`\n    <script type="module" async src="${src}"></script>`);
       return Buffer.concat([bytes.subarray(0, offset), script, bytes.subarray(offset)]);
@@ -33,20 +42,17 @@ function addExtension(bytes, relative) {
 }
 
 export async function consolePage(incoming, headers, signal, relative) {
-  const type = headers['content-type']?.split(';')[0].trim().toLowerCase();
-  const encoding = headers['content-encoding']?.toLowerCase().trim();
-  if (incoming.statusCode !== 200 || type !== 'text/html' || (encoding && encoding !== 'identity')) return null;
+  if (incoming.statusCode !== 200 || identityContentType(headers) !== 'text/html') return null;
   const chunks = [];
   for await (const chunk of incoming) chunks.push(chunk);
   signal.throwIfAborted();
   const original = Buffer.concat(chunks);
   const body = addExtension(original, relative);
   if (body !== original) {
-    for (const header of ['content-encoding', 'content-md5', 'digest', 'content-digest', 'repr-digest', 'etag', 'last-modified']) {
-      delete headers[header];
-    }
+    replaceBodyHeaders(headers, body.length);
+    delete headers.etag;
+    delete headers['last-modified'];
     headers['cache-control'] = 'no-store';
-    headers['content-length'] = String(body.length);
   }
   return { status: 200, headers, body };
 }

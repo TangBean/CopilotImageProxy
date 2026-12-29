@@ -4,11 +4,10 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import {
-  createUsageHourlyReader, parseRelativeDayPeriod, resolveRelativeDayRange, UsageRangeError,
-} from '../src/usage-range.mjs';
+import { parseRelativeDayPeriod, resolveRelativeDayRange } from '../src/usage-range.mjs';
+import { UsageRangeError } from '../src/usage-response.mjs';
 import { resolveUsageDatabasePath } from '../src/usage-db-path.mjs';
-import { createUsageDb, createUsageRangeReader } from './helpers/usage-db.mjs';
+import { createUsageDb, createUsageHourlyReader, createUsageRangeReader } from './helpers/usage-db.mjs';
 
 const DAY = 86400000;
 const now = Date.parse('2026-01-03T06:34:56Z');

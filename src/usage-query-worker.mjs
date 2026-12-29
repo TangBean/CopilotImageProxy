@@ -1,7 +1,8 @@
 import { parentPort } from 'node:worker_threads';
-import { executeUsageQuery, UsageRangeError } from './usage-range.mjs';
+import { executeUsageQuery } from './usage-sqlite.mjs';
+import { UsageRangeError } from './usage-response.mjs';
 
-parentPort.on('message', async ({ path, ...query }) => {
+parentPort.on('message', async ({ path, query }) => {
   try {
     parentPort.postMessage({ result: await executeUsageQuery(path, query) });
   } catch (error) {

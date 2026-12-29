@@ -18,17 +18,7 @@ function Quote-NativeArgument([string]$Value) {
     return '"' + ($Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
 }
 
-function Read-ServiceStateJson {
-    # The manager replaces this file on readiness and removes it before the launcher exits.
-    try {
-        $file = [IO.File]::Open($statePath, 'Open', 'Read', 'Read, Delete')
-    } catch [IO.FileNotFoundException] {
-        return $null
-    }
-    $reader = [IO.StreamReader]::new($file)
-    try { return $reader.ReadToEnd() }
-    finally { $reader.Dispose() }
-}
+. (Join-Path $PSScriptRoot 'service-state.ps1')
 
 try {
     if ([string]::IsNullOrWhiteSpace($Config)) { $configPath = Join-Path $projectRoot 'config.json' }
@@ -36,41 +26,27 @@ try {
     else { $configPath = [IO.Path]::GetFullPath((Join-Path $callerDirectory $Config)) }
     if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw "Missing proxy config: $configPath" }
     $encodedArgs = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($CopilotArgs) -Compress)))
-    $query = @'
-import {pathToFileURL} from 'node:url';
-import {createHash} from 'node:crypto';
-const {loadConfig}=await import(pathToFileURL(process.argv[1]).href);
-const {classifyCopilotArgs}=await import(pathToFileURL(process.argv[2]).href);
-const {launchContextDigest}=await import(new URL('./launch-context.mjs',pathToFileURL(process.argv[2])));
-const config=loadConfig(process.argv[3],{managedStart:true});
-const args=JSON.parse(Buffer.from(process.argv[4],'base64').toString('utf8'));
-if(!classifyCopilotArgs(args).managed)throw new Error('Use the foreground CLI for auth, help, debug or MCP commands.');
-console.log(JSON.stringify({host:config.host,port:config.port,timeout:config.upstreamStartupTimeoutMs,argsDigest:createHash('sha256').update(JSON.stringify(args)).digest('hex'),startupContextDigest:launchContextDigest(args,process.cwd(),process.env)}));
-'@
-    $queryResult = & $nodePath --input-type=module -e $query (Join-Path $projectRoot 'src\config.mjs') (Join-Path $projectRoot 'src\upstream.mjs') $configPath $encodedArgs
+    $queryResult = & $nodePath (Join-Path $projectRoot 'src\launch-context.mjs') $configPath $encodedArgs
     if ($LASTEXITCODE -ne 0) { throw 'Invalid background start configuration or command.' }
     $details = $queryResult | ConvertFrom-Json
-    $configHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
     $null = New-Item -ItemType Directory -Path $runDirectory -Force
     if ((Get-Item -LiteralPath $runDirectory).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing redirected .run directory.' }
     $lockHandle = [IO.File]::Open((Join-Path $runDirectory 'lifecycle.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    $stateJson = Read-ServiceStateJson
-    if ($null -ne $stateJson) {
-        $previous = $stateJson | ConvertFrom-Json
+    $previous = Read-ServiceState $statePath
+    if ($null -ne $previous) {
         if (-not ($previous.PSObject.Properties.Name -contains 'managerPid')) { throw 'An old proxy instance is recorded. Stop v1 before starting the managed version.' }
         $existing = Get-Process -Id ([int]$previous.managerPid) -ErrorAction SilentlyContinue
         if ($null -ne $existing) {
             try {
                 if ($existing.StartTime.ToUniversalTime().Ticks -ne [long]$previous.managerStartTimeUtcTicks) { throw 'The recorded manager PID was reused; no process was changed.' }
-                $statusOutput = & $nodePath (Join-Path $projectRoot 'src\control.mjs') status $statePath
+                $statusOutput = & $nodePath (Join-Path $projectRoot 'src\control.mjs') status $statePath $previous.runId $previous.managerPid $previous.managerStartTimeUtcTicks
                 if ($LASTEXITCODE -ne 0) { throw 'Recorded manager exists but does not respond. Inspect logs or stop it.' }
                 $status = $statusOutput | ConvertFrom-Json
-                if ($status.configSha256 -cne $configHash -or $status.argsDigest -cne $details.argsDigest -or $status.startupContextDigest -cne $details.startupContextDigest) { throw 'Service is running with different settings, working directory or environment; stop it before restarting.' }
+                if ($status.configSha256 -cne $details.configSha256 -or $status.argsDigest -cne $details.argsDigest -or $status.startupContextDigest -cne $details.startupContextDigest) { throw 'Service is running with different settings, working directory or environment; stop it before restarting.' }
                 Write-Output "CopilotImageProxy is already $($status.status): $($status.healthUrl)"
                 return
             } finally { $existing.Dispose() }
         }
-        [IO.File]::Delete($statePath)
     }
     $nativeArgs = @($entryPath, '--config', $configPath, '--') + @($CopilotArgs)
     $argumentString = ($nativeArgs | ForEach-Object { Quote-NativeArgument $_ }) -join ' '
@@ -80,18 +56,16 @@ console.log(JSON.stringify({host:config.host,port:config.port,timeout:config.ups
     while ([DateTime]::UtcNow -lt $deadline) {
         $startedProcess.Refresh()
         if ($startedProcess.HasExited) { throw "Launcher exited with code $($startedProcess.ExitCode). Inspect .run\stderr.log." }
-        $stateJson = Read-ServiceStateJson
-        if ($null -ne $stateJson) {
-            $state = $stateJson | ConvertFrom-Json
-            if ($state.launcherPid -eq $startedProcess.Id) {
-                # Once the managed startup state exists, stop.ps1 can cancel npm
-                # resolution or server initialization instead of waiting for readiness.
-                if ($null -ne $lockHandle) { $lockHandle.Dispose(); $lockHandle = $null }
-                if ($state.status -ne 'ready') { Start-Sleep -Milliseconds 250; continue }
-                Write-Output "Started proxy $($state.healthUrl) with official copilot-api $($state.copilotVersion) at $($state.upstream)."
-                Write-Output "Manager PID $($state.managerPid); use scripts\stop.ps1 to stop both services."
-                return
-            }
+        $state = Read-ServiceState $statePath
+        if ($null -ne $state -and $state.launcherPid -eq $startedProcess.Id -and
+            ($null -eq $previous -or $state.runId -ne $previous.runId)) {
+            # Once the managed startup state exists, stop.ps1 can cancel npm
+            # resolution or server initialization instead of waiting for readiness.
+            if ($null -ne $lockHandle) { $lockHandle.Dispose(); $lockHandle = $null }
+            if ($state.status -ne 'ready') { Start-Sleep -Milliseconds 250; continue }
+            Write-Output "Started proxy $($state.healthUrl) with official copilot-api $($state.copilotVersion) at $($state.upstream)."
+            Write-Output "Manager PID $($state.managerPid); use scripts\stop.ps1 to stop both services."
+            return
         }
         Start-Sleep -Milliseconds 250
     }

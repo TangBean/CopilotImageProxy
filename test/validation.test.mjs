@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import http from 'node:http';
-import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readImageSample } from '../scripts/image-sample.mjs';
+import { listen } from './helpers/usage-http.mjs';
 
 async function removeFixture(directory) {
   assert.equal(dirname(resolve(directory)), resolve(tmpdir()));
@@ -39,10 +39,7 @@ test('validation scripts reject empty image samples before producing reports or 
     res.writeHead(400, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ status: 'failed', error: { code: 'unexpected_request' } }));
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const baseUrl = await listen(t, server);
   for (const script of ['validate-sample.mjs', 'validate-live.mjs', 'validate-tool-roundtrip.mjs']) {
     const output = join(directory, script + '.json');
     const args = script === 'validate-sample.mjs' ? [sample, output] : [sample, output, baseUrl];
@@ -53,6 +50,43 @@ test('validation scripts reject empty image samples before producing reports or 
     await assert.rejects(readFile(output), { code: 'ENOENT' });
   }
   assert.equal(requests, 0);
+});
+
+test('live checks reject contradictory SSE completion and invalid tool calls before continuing', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'cip-validation-'));
+  t.after(() => removeFixture(directory));
+  const sample = join(directory, 'sample.jsonl');
+  const image = { type: 'input_image', image_url: 'data:image/png;base64,AA==' };
+  await writeFile(sample, JSON.stringify({ type: 'response_item', payload: { type: 'message', content: [image, image] } }));
+  const output = join(directory, 'report.json');
+  let reply;
+  let requests;
+  const baseUrl = await listen(t, http.createServer((req, res) => {
+    req.resume();
+    requests++;
+    res.end(reply);
+  }));
+  const call = { type: 'function_call', name: 'proxy_read_preview', arguments: '{}' };
+  const delta = 'data: {"type":"response.output_text.delta","delta":"PROXY_TEXT_OK"}\n\n';
+  const completed = 'data: {"type":"response.completed","response":{"status":"completed"}}\n\n';
+  for (const [script, data] of [
+    ['validate-tool-roundtrip.mjs', JSON.stringify({ status: 'completed', output: [call] })],
+    ['validate-tool-roundtrip.mjs', JSON.stringify({ status: 'completed', output: [{ ...call, call_id: 'id', arguments: '[]' }] })],
+    ['validate-live.mjs', delta + completed.replace('"completed"', '"incomplete"')],
+    ['validate-live.mjs', delta.replace('PROXY_TEXT_OK', 'unexpected') + completed],
+    ['validate-live.mjs', delta + 'data: {"type":"response.failed"}\n\n' + completed],
+    ['validate-live.mjs', delta + completed + completed],
+    ['validate-live.mjs', delta + completed + delta],
+  ]) {
+    reply = data;
+    requests = 0;
+    const result = await run(script, [sample, output, baseUrl]);
+    assert.equal(result.code, 1, script);
+    assert.equal(requests, 1, script);
+    const report = JSON.parse(await readFile(output, 'utf8'));
+    assert.equal(report.pass, false);
+    assert.equal(report.checks.length, 1);
+  }
 });
 
 test('sample reader preserves typed image order, ignores UI mirrors, and validates required counts', async t => {

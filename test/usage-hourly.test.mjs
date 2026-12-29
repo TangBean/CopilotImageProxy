@@ -3,8 +3,8 @@ import { access, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { createUsageHourlyReader, UsageRangeError } from '../src/usage-range.mjs';
-import { createUsageDb, createUsageRangeReader } from './helpers/usage-db.mjs';
+import { UsageRangeError } from '../src/usage-response.mjs';
+import { createUsageDb, createUsageHourlyReader, createUsageRangeReader } from './helpers/usage-db.mjs';
 
 const HOUR = 3600000;
 const start = Date.parse('2026-11-08T16:00:00Z');

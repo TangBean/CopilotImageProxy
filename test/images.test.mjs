@@ -314,6 +314,8 @@ test('LRU budget includes result and alias indexes and refreshes cache access or
   await processor.transformPayload(message(urls[0]));
   await processor.transformPayload(message(urls[1]));
   assert.equal((await processor.transformPayload(message(urls[0]))).stats.cacheHits, 1);
+  const repeated = await processor.transformPayload(message(urls[0], urls[1], urls[0]));
+  assert.equal(repeated.stats.wireCacheHits, 3);
   const third = await processor.transformPayload(message(urls[2]));
   assert.equal(third.stats.cacheEvictions, 1);
   assert.equal(third.stats.cacheEntries, 2);
@@ -496,6 +498,31 @@ test('late cancellation leaves cached and pending images unchanged together', as
   controller.abort();
   await assert.rejects(processing, { name: 'AbortError' });
   assert.deepEqual(payload, original);
+});
+
+test('retrying repeated images immediately after cancellation keeps the replacement work and per-part totals', async t => {
+  const processor = createImageProcessor({ imageConcurrency: 2 });
+  t.after(() => processor.close());
+  const png = await noisePng(800, 400);
+  const source = dataUrl(png);
+  const alias = source.replace('base64,', 'base64,\n');
+  const originals = [source, source, alias, alias];
+  const before = message(...originals);
+  const controller = new AbortController();
+  const cancelled = processor.transformPayload(before, { signal: controller.signal });
+  controller.abort();
+  const retry = processor.transformPayload(message(...originals));
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.deepEqual(before.input[0].content.map(part => part.image_url), originals);
+  const { payload, stats } = await retry;
+  assert.equal(new Set(payload.input[0].content.map(part => part.image_url)).size, 1);
+  assert.equal(stats.transformed, originals.length);
+  assert.equal(stats.inputBytes, png.length * originals.length);
+  assert.equal(stats.cacheMisses, 1);
+  assert.equal(stats.wireCacheHits, 2);
+  assert.equal(stats.contentCacheHits, 1);
+  assert.equal(stats.imageEncodeOperations, 1);
+  assert.equal((await processor.transformPayload(message(...originals))).stats.wireCacheHits, originals.length);
 });
 
 test('passes non-object JSON and unrecognized payload shapes unchanged', async () => {

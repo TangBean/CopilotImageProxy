@@ -2,7 +2,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getUsagePeriod, readUsageRange, resolveRelativeDayRange } from '../../src/usage-range.mjs';
+import { getUsagePeriod, prepareUsageRead, resolveRelativeDayRange, usageEndpoint } from '../../src/usage-range.mjs';
+
+export function createUsageHourlyReader(config = {}, options) {
+  return prepareUsageRead(usageEndpoint('/token-usage/hourly'), new URLSearchParams(), null, config, options);
+}
 
 export function createUsageRangeReader({ sqliteDbPath = null, usageTimezone = '+08:00' } = {}, {
   now = () => Date.now(), openDatabase,
@@ -10,7 +14,8 @@ export function createUsageRangeReader({ sqliteDbPath = null, usageTimezone = '+
   return async (pathname, params, signal) => {
     const range = resolveRelativeDayRange(getUsagePeriod(params), usageTimezone, now);
     if (range === null) return null;
-    return readUsageRange(pathname, params, range, sqliteDbPath, { openDatabase, signal });
+    const read = prepareUsageRead(usageEndpoint(pathname), params, range, { sqliteDbPath }, { openDatabase });
+    return read(undefined, signal);
   };
 }
 
