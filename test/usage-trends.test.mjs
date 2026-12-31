@@ -97,6 +97,34 @@ test('latest visible measurement, pointer, keyboard and explicit day selection s
   assert.equal(find(view.root, 'output-speed-all').getAttribute('aria-pressed'), 'true');
 });
 
+test('keyboard focus uses a guide while the highlighted points follow the current reading', () => {
+  const view = viewer();
+  const root = view.render(summary(
+    day('2026-11-01', { alpha: 0, beta: 4 }),
+    day('2026-11-02', { alpha: null, beta: 3 }),
+    day('2026-11-03', { alpha: null, beta: null }),
+  ));
+  const window = root.ownerDocument.defaultView;
+  const first = find(root, 'output-speed-day', '2026-11-01');
+  first.focus();
+  const guide = find(root, 'focus-guide');
+  const marker = find(root, 'output-speed-active-day', '2026-11-01');
+  const position = marker.getAttribute('transform');
+  assert.equal(window.getComputedStyle(first).outlineStyle, 'none');
+  assert.equal(window.getComputedStyle(guide).visibility, 'visible');
+  assert.equal(guide.getAttribute('transform'), position);
+  assert.equal(marked(root, 'highlighted').length, 2);
+
+  view.interact('day', '2026-11-02', 'mouseenter');
+  assert.equal(guide.getAttribute('transform'), position);
+  assert.notEqual(marker.getAttribute('transform'), position);
+  const highlighted = marked(root, 'highlighted');
+  assert.equal(highlighted.length, 1);
+  assert.equal(highlighted[0], find(root, 'output-speed-model', 'beta').lastElementChild);
+  view.interact('day', '2026-11-03');
+  assert.equal(marked(root, 'highlighted').length, 0);
+});
+
 test('null and invalid speeds break lines while measured zero retains its point', () => {
   const view = viewer();
   const values = [2, null, 3, undefined, 0, NaN, Infinity, -Infinity, 4, 5];

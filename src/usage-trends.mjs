@@ -88,6 +88,17 @@ export function createTrendChart(document, metric, colors = new Map()) {
 
   const panel = html('div', 'mt-3 overflow-hidden rounded-lg border border-line-soft');
   panel.setAttribute(attr('panel'), '');
+  const styles = html('style', '', `
+    @supports selector(:has(:focus-visible)) {
+      [${attr('chart')}] rect:focus { outline: none; }
+      [${attr('chart')}]:has(:focus-visible) [data-focus-guide] { visibility: visible; }
+    }
+    [${attr('chart')}] circle[data-highlighted] {
+      r: 4.75px;
+      stroke: var(--color-surface);
+      stroke-width: 1.75;
+    }
+  `);
   const header = html('div', 'flex items-center bg-sunken px-2.5 py-1.5');
   const title = html('span', 'text-[13px] font-semibold text-ink-soft');
   title.id = metric + '-title';
@@ -98,7 +109,7 @@ export function createTrendChart(document, metric, colors = new Map()) {
   legend.setAttribute(attr('legend'), '');
   const values = html('div', 'mt-2 flex flex-wrap gap-2 rounded-md bg-sunken px-2.5 py-2 text-[13px] text-ink-soft');
   values.setAttribute(attr('values'), '');
-  panel.append(header, body);
+  panel.append(styles, header, body);
 
   let width = 720;
   let model = null;
@@ -142,8 +153,13 @@ export function createTrendChart(document, metric, colors = new Map()) {
       if (remaining && (index % interval || remaining < interval / 2)) return;
       graph.append(svg('text', { ...tick, x: x(index), y: height - 10, 'text-anchor': 'middle' }, label));
     });
-    const marker = svg('line', { y1: top, y2: bottom, stroke: 'var(--color-line)', 'stroke-dasharray': '4 4' });
-    graph.append(marker);
+    const guide = { y1: top, y2: bottom, 'stroke-dasharray': '4 4' };
+    const marker = svg('line', { ...guide, stroke: 'var(--color-ink-faint)', 'stroke-opacity': 0.55 });
+    const focusGuide = svg('line', {
+      ...guide, 'data-focus-guide': '', stroke: 'var(--color-accent)', 'stroke-width': 2, visibility: 'hidden',
+    });
+    graph.append(marker, focusGuide);
+    const points = data.dates.map(() => []);
     for (const line of visible) {
       const group = svg('g', line.id === total ? { 'data-cost-total-series': '' } : { [attr('model')]: line.id });
       let path = '';
@@ -151,7 +167,9 @@ export function createTrendChart(document, metric, colors = new Map()) {
         if (value === null) return;
         const command = index && line.values[index - 1] !== null ? 'L' : 'M';
         path += `${command}${x(index)},${y(value)} `;
-        group.append(svg('circle', { cx: x(index), cy: y(value), r: 2.5, fill: line.color }));
+        const point = svg('circle', { cx: x(index), cy: y(value), r: 2.5, fill: line.color });
+        points[index].push(point);
+        group.append(point);
       });
       group.prepend(svg('path', {
         d: path, fill: 'none', stroke: line.color, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-width': 2.25,
@@ -160,9 +178,12 @@ export function createTrendChart(document, metric, colors = new Map()) {
     }
 
     const readings = index => visible.map(line => `${line.label}: ${format(line.values[index])}`);
+    let highlighted = [];
     function show(index) {
-      marker.setAttribute('x1', x(index));
-      marker.setAttribute('x2', x(index));
+      for (const point of highlighted) point.removeAttribute('data-highlighted');
+      highlighted = points[index];
+      for (const point of highlighted) point.setAttribute('data-highlighted', '');
+      marker.setAttribute('transform', `translate(${x(index)})`);
       marker.setAttribute(attr('active-day'), data.dates[index]);
       values.replaceChildren(html('span', 'font-semibold text-ink', data.labels[index]));
       for (const reading of readings(index)) {
@@ -181,6 +202,7 @@ export function createTrendChart(document, metric, colors = new Map()) {
       });
       const select = () => { date = day; show(index); };
       for (const event of ['click', 'focus', 'mouseenter']) target.addEventListener(event, select);
+      target.addEventListener('focus', () => focusGuide.setAttribute('transform', `translate(${x(index)})`));
       target.append(svg('title', {}, tooltip));
       graph.append(target);
     });
